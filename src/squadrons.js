@@ -52,3 +52,30 @@ export function flightsForSquadron(flights, squadronId) {
   if (!squadron) return []
   return flights.filter((f) => f.id.toUpperCase().startsWith(squadron.prefix))
 }
+
+/** Squadrons present in a Data Entry Matrix, in SOS display order. */
+export function squadronsInFlights(flights) {
+  const present = new Set()
+  for (const flight of flights || []) {
+    const squadron = squadronForFlightId(flight?.id)
+    if (squadron) present.add(squadron.id)
+  }
+  return SQUADRONS.filter((s) => present.has(s.id))
+}
+
+export function matrixGroupKey(squadrons) {
+  const ids = (squadrons || [])
+    .map((s) => (typeof s === 'string' ? s : s?.id))
+    .filter(Boolean)
+  return ids.join('-') || 'all'
+}
+
+export function matrixGroupLabel(squadrons) {
+  const names = (squadrons || [])
+    .map((s) => (typeof s === 'string' ? SQUADRONS.find((sq) => sq.id === s)?.name || s : s?.name))
+    .filter(Boolean)
+  if (names.length === 0) return 'Unknown squadrons'
+  if (names.length === 1) return names[0]
+  if (names.length === 2) return `${names[0]} & ${names[1]}`
+  return `${names.slice(0, -1).join(', ')}, & ${names[names.length - 1]}`
+}

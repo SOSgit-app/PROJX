@@ -1,13 +1,28 @@
 import './style.css'
+import {
+  apiEnabled,
+  apiLogin,
+  apiResetAll,
+  clearApiToken,
+  subscribeAppEvents,
+  subscribeFlight,
+} from './api.js'
 import { parseProjectXWorkbook } from './parser.js'
+import { clearLocalSessions, getClassSession, listClassSessions, saveClassSession } from './sessions.js'
+import { formatPct, loadStandings, rankSquadrons } from './standings.js'
 import {
   SQUADRONS,
   flightsForSquadron,
+  matrixGroupKey,
+  matrixGroupLabel,
   squadronForFlightId,
+  squadronsInFlights,
 } from './squadrons.js'
 import { findNotetaker, normalizeTaskCode, notetakersForVersion, NOTETAKERS } from './notetakers.js'
 import { penaltiesForTask } from './penalties.js'
-import { downloadFlightReport } from './report.js'
+import { QUICK_STUDENT_COMMENTS } from './quickComments.js'
+import { downloadAppBackup, downloadSquadronCsv } from './exportAll.js'
+import { downloadPhasePdf } from './taskPdf.js'
 import {
   RUBRIC_CRITERIA,
   RUBRIC_LEVELS,
@@ -19,17 +34,21 @@ import {
   addTaskComment,
   addTaskInjury,
   addTaskPenalty,
-  buildFlightBackup,
+  adjustTaskTimer,
+  applyRemoteFlightStudents,
+  clearLocalAppData,
   clearTaskComments,
   clearTaskInjuries,
   clearTaskPenalties,
   clearTaskRubric,
-  downloadFlightBackup,
   formatDuration,
   getClassId,
+  getFlightLoadouts,
   getFlightStudents,
+  getLoadoutForTask,
   getTaskElapsedMs,
   getTaskRecord,
+  normalizeRecord,
   normalizeResult,
   pauseTaskTimer,
   removeTaskComment,
@@ -38,16 +57,23 @@ import {
   restartTaskTimer,
   restoreFlightBackupFromFile,
   setClassId,
-  setFlightStudents,
+  setFlightRoster,
   setRubricMark,
   setTaskGrade,
   startTaskTimer,
+  syncFlightStudents,
+  updateTaskPenalty,
 } from './profile.js'
 
 const AUTH_KEY = 'projx-auth-v1'
 const THEME_KEY = 'projx-theme-v1'
 const SESSION_KEY = 'projx-last-session-v1'
 const APP_PASSWORD = 'redpants1950'
+const RESET_PASSWORD = 'sosredpants1950'
+
+let unsubscribeFlightLive = null
+let unsubscribeAppLive = null
+let homeSessionsTimer = null
 
 function readStoredTheme() {
   try {
@@ -90,6 +116,7 @@ function saveLastSession() {
       SESSION_KEY,
       JSON.stringify({
         classId: state.classId,
+        groupKey: state.groupKey || '',
         fileName: state.fileName || '',
         squadronId: state.squadronId,
         flightId: state.flightId,
@@ -127,20 +154,62 @@ function clearLastSession() {
   }
 }
 
+function lastSessionStillLoaded(session) {
+  if (!session?.classId) return false
+  if (!apiEnabled()) return true
+  if (!state.sessionsLoaded) return false
+  const classId = String(session.classId).toUpperCase()
+  const groupKey = String(session.groupKey || '')
+  return (state.sessions || []).some((item) => {
+    if (String(item.classId || '').toUpperCase() !== classId) return false
+    if (groupKey) return String(item.groupKey || '') === groupKey
+    return true
+  })
+}
+
+function visibleLastSession() {
+  const session = readLastSession()
+  if (!session) return null
+  if (apiEnabled() && !lastSessionStillLoaded(session)) {
+    if (state.sessionsLoaded) clearLastSession()
+    return null
+  }
+  return session
+}
+
 async function resumeLastSchedule() {
   const session = readLastSession()
   if (!session) {
     setState({
-      statusMessage: 'No saved schedule found. Upload the matrix again.',
+      statusMessage: 'No saved schedule found. Select a class session.',
       error: '',
     })
     return
   }
   try {
+    let workbook = session.workbook
+    let fileName = session.fileName || session.workbook?.fileLabel || ''
+    if (apiEnabled()) {
+      const live = await getClassSession(session.classId, session.groupKey || '')
+      if (!live?.workbook?.flights?.length) {
+        clearLastSession()
+        throw new Error('That class session is no longer loaded.')
+      }
+      workbook = live.workbook
+      fileName = live.fileName || fileName
+      session.groupKey = live.groupKey || session.groupKey
+    }
+    const flightOk = workbook.flights.some(
+      (f) => String(f?.id || '').toUpperCase() === String(session.flightId).toUpperCase(),
+    )
+    if (!flightOk) {
+      throw new Error('That flight is not in the loaded class matrix.')
+    }
     setClassId(session.classId)
     state.classId = session.classId
-    state.workbook = session.workbook
-    state.fileName = session.fileName || session.workbook.fileLabel || ''
+    state.groupKey = session.groupKey || matrixGroupKey(squadronsInFlights(workbook.flights))
+    state.workbook = workbook
+    state.fileName = fileName
     state.squadronId = session.squadronId || null
     state.flightId = session.flightId
     state.activeTask = null
@@ -157,7 +226,7 @@ async function resumeLastSchedule() {
     render()
   } catch (err) {
     setState({
-      error: err.message || 'Could not resume the last schedule. Upload the matrix again.',
+      error: err.message || 'Could not resume the last schedule. Select a class session.',
       step: 'upload',
     })
   }
@@ -177,6 +246,7 @@ function unlockSession() {
   } catch {
     /* ignore */
   }
+  connectAppLive()
 }
 
 const APP_STEPS = new Set([
@@ -188,6 +258,8 @@ const APP_STEPS = new Set([
   'task',
   'resources-list',
   'resources-view',
+  'standings',
+  'settings',
 ])
 
 const state = {
@@ -204,11 +276,20 @@ const state = {
   resourceCode: null,
   returnStep: 'upload',
   classId: getClassId(),
+  groupKey: '',
   taskRecord: null,
   recordCache: {},
   statusMessage: '',
   error: '',
   modal: null,
+  sessions: [],
+  sessionsLoaded: false,
+  sessionsLoading: false,
+  standings: null,
+  standingsClassId: '',
+  standingsClasses: [],
+  standingsLoading: false,
+  standingsError: '',
 }
 
 const app = document.querySelector('#app')
@@ -274,6 +355,37 @@ function currentFlightStudents() {
   return getFlightStudents(state.classId || getClassId(), state.flightId)
 }
 
+function currentFlightLoadouts() {
+  return getFlightLoadouts(state.classId || getClassId(), state.flightId)
+}
+
+function currentTaskLoadout(taskCode = activeTaskRecord()?.task) {
+  return getLoadoutForTask(state.classId || getClassId(), state.flightId, taskCode)
+}
+
+function commentStudentsForTask(taskCode) {
+  const roster = currentFlightStudents()
+  const loadout = currentTaskLoadout(taskCode)
+  if (!loadout?.studentIds?.length) {
+    return { students: roster, leaderId: '' }
+  }
+  const selected = roster.filter((s) => loadout.studentIds.includes(s.id))
+  return {
+    students: selected.length ? selected : roster,
+    leaderId: loadout.leaderId || '',
+  }
+}
+
+function renderTaskLoadoutLine(taskCode) {
+  const picker = commentStudentsForTask(taskCode)
+  if (!picker.students.length || !currentTaskLoadout(taskCode)?.studentIds?.length) return ''
+  const leader = picker.students.find((s) => s.id === picker.leaderId)
+  const names = picker.students.map((s) => s.name).filter(Boolean)
+  return `<p class="task-loadout-line"><strong>Loadout</strong>${
+    leader ? ` · Leader ${escapeHtml(leader.name)}` : ''
+  }${names.length ? ` · ${escapeHtml(names.join(', '))}` : ''}</p>`
+}
+
 /** Live penalty countdowns keyed by recorded penalty id. */
 const penaltyTimers = new Map()
 
@@ -290,9 +402,13 @@ function penaltyCountdownLeft(penaltyId) {
   return Math.max(0, Math.ceil((entry.endsAt - Date.now()) / 1000))
 }
 
-function startPenaltyCountdown(penaltyId, seconds) {
+function startPenaltyCountdown(penaltyId, seconds, opts = {}) {
   const secs = Number(seconds)
-  if (!penaltyId || !Number.isFinite(secs) || secs <= 0) return
+  if (!penaltyId || !Number.isFinite(secs) || secs <= 0) {
+    stopPenaltyCountdown(penaltyId)
+    return
+  }
+  const startedAt = opts.startedAt || Date.now()
   stopPenaltyCountdown(penaltyId)
   const endsAt = Date.now() + secs * 1000
   const selectorId =
@@ -318,7 +434,7 @@ function startPenaltyCountdown(penaltyId, seconds) {
     }
   }
   const tickId = window.setInterval(tick, 200)
-  penaltyTimers.set(penaltyId, { endsAt, tickId })
+  penaltyTimers.set(penaltyId, { endsAt, tickId, startedAt })
   tick()
 }
 
@@ -326,8 +442,12 @@ function isResourceStep(step = state.step) {
   return step === 'resources-list' || step === 'resources-view'
 }
 
+function isOverlayStep(step = state.step) {
+  return isResourceStep(step) || step === 'standings' || step === 'settings'
+}
+
 function rememberReturnStep() {
-  if (!isResourceStep(state.step) && APP_STEPS.has(state.step)) {
+  if (!isOverlayStep(state.step) && APP_STEPS.has(state.step)) {
     return state.step
   }
   return state.returnStep || 'upload'
@@ -386,6 +506,12 @@ async function goBack() {
     closeResources()
     return
   }
+  if (step === 'standings' || step === 'settings') {
+    const back =
+      state.returnStep && !isOverlayStep(state.returnStep) ? state.returnStep : 'upload'
+    setState({ step: back, menuOpen: false, standingsError: '' })
+    return
+  }
   if (step === 'task') {
     state.activeTask = null
     state.taskRecord = null
@@ -417,12 +543,13 @@ async function goBack() {
   }
   if (step === 'squadron') {
     setState({
-      step: 'class-profile',
+      step: 'upload',
       squadronId: null,
       flightId: null,
       activeTask: null,
       menuOpen: false,
     })
+    void refreshClassSessions()
     return
   }
   if (step === 'class-profile') {
@@ -438,10 +565,9 @@ async function goBack() {
 }
 
 function resetToUpload() {
+  disconnectFlightLive()
   setState({
     step: 'upload',
-    workbook: null,
-    fileName: '',
     squadronId: null,
     flightId: null,
     activeTask: null,
@@ -454,6 +580,66 @@ function resetToUpload() {
     statusMessage: '',
     error: '',
   })
+  void refreshClassSessions()
+}
+
+let applyingAppReset = false
+
+async function applyAppDataReset({ remote = false } = {}) {
+  if (applyingAppReset) return
+  applyingAppReset = true
+  try {
+    disconnectFlightLive()
+    clearLastSession()
+    clearLocalSessions()
+    await clearLocalAppData()
+    setState({
+      step: 'upload',
+      workbook: null,
+      fileName: '',
+      squadronId: null,
+      flightId: null,
+      activeTask: null,
+      menuOpen: false,
+      resourceVersion: null,
+      resourceCode: null,
+      returnStep: 'upload',
+      classId: '',
+      groupKey: '',
+      taskRecord: null,
+      recordCache: {},
+      sessions: [],
+      sessionsLoaded: true,
+      modal: null,
+      error: '',
+      statusMessage: remote
+        ? 'App data was reset from another device.'
+        : 'All app data has been wiped.',
+    })
+  } finally {
+    applyingAppReset = false
+  }
+}
+
+async function handleResetAllData() {
+  const password = window.prompt('Enter the reset password to wipe all app data:')
+  if (password == null) {
+    setState({ menuOpen: false, statusMessage: 'Reset cancelled.' })
+    return
+  }
+  try {
+    if (apiEnabled()) {
+      await apiResetAll(password)
+    } else if (password !== RESET_PASSWORD) {
+      throw new Error('Incorrect reset password.')
+    }
+    await applyAppDataReset()
+  } catch (err) {
+    setState({
+      menuOpen: false,
+      error: err.message || 'Could not reset app data.',
+    })
+  }
 }
 
 function requireClassId() {
@@ -492,16 +678,187 @@ async function preloadFlightRecords() {
   if (!flight || !classId) return
   const tasks = [...(flight.phase1 || []), ...(flight.phase2 || [])]
   const cache = { ...state.recordCache }
-  await Promise.all(
-    tasks.map(async (t) => {
+  await Promise.all([
+    ...tasks.map(async (t) => {
       const record = await getTaskRecord(classId, flight.id, t.task)
       cache[cacheKey(t.task)] = record
     }),
-  )
+    syncFlightStudents(classId, flight.id).catch(() => null),
+  ])
   state.recordCache = cache
+  connectFlightLive(classId, flight.id)
 }
 
-async function handleFile(file) {
+function disconnectFlightLive() {
+  if (typeof unsubscribeFlightLive === 'function') {
+    unsubscribeFlightLive()
+  }
+  unsubscribeFlightLive = null
+}
+
+function disconnectAppLive() {
+  if (typeof unsubscribeAppLive === 'function') {
+    unsubscribeAppLive()
+  }
+  unsubscribeAppLive = null
+}
+
+function connectAppLive() {
+  if (unsubscribeAppLive || !apiEnabled() || !state.unlocked) return
+  unsubscribeAppLive = subscribeAppEvents({
+    onDataReset: () => {
+      void applyAppDataReset({ remote: true })
+    },
+    onSessionUpdated: () => {
+      void refreshClassSessions()
+    },
+  })
+}
+
+function stopHomeSessionWatch() {
+  if (homeSessionsTimer) {
+    clearInterval(homeSessionsTimer)
+    homeSessionsTimer = null
+  }
+}
+
+function startHomeSessionWatch() {
+  if (homeSessionsTimer || !apiEnabled() || !state.unlocked || state.step !== 'upload') return
+  homeSessionsTimer = setInterval(() => {
+    if (state.step !== 'upload' || !state.unlocked) {
+      stopHomeSessionWatch()
+      return
+    }
+    void refreshClassSessions()
+  }, 12000)
+}
+
+function connectFlightLive(classId, flightId) {
+  disconnectFlightLive()
+  if (!apiEnabled() || !classId || !flightId) return
+
+  unsubscribeFlightLive = subscribeFlight(classId, flightId, {
+    onRecordUpdated: ({ record }) => {
+      if (!record?.taskCode) return
+      const normalized = normalizeRecord(
+        record,
+        classId,
+        flightId,
+        record.taskCode,
+      )
+      state.recordCache[cacheKey(record.taskCode)] = normalized
+      const active = activeTaskRecord()
+      const activeCode = normalizeTaskCode(active?.task) || active?.task || ''
+      if (
+        active &&
+        String(activeCode).toUpperCase() === String(record.taskCode).toUpperCase()
+      ) {
+        state.taskRecord = normalized
+      }
+      render()
+    },
+    onRecordDeleted: ({ taskCode }) => {
+      if (!taskCode) return
+      delete state.recordCache[cacheKey(taskCode)]
+      const active = activeTaskRecord()
+      const activeCode = normalizeTaskCode(active?.task) || active?.task || ''
+      if (
+        active &&
+        String(activeCode).toUpperCase() === String(taskCode).toUpperCase()
+      ) {
+        state.taskRecord = null
+      }
+      render()
+    },
+    onStudentsUpdated: ({ students, loadouts }) => {
+      applyRemoteFlightStudents(classId, flightId, students || [], loadouts)
+      render()
+    },
+    onSessionUpdated: ({ classId: nextClass, groupKey }) => {
+      if (String(nextClass || '').toUpperCase() !== String(classId).toUpperCase()) return
+      if (groupKey && state.groupKey && groupKey !== state.groupKey) return
+      void reloadCurrentClassMatrix()
+    },
+    onDataReset: () => {
+      void applyAppDataReset({ remote: true })
+    },
+  })
+}
+
+async function refreshClassSessions({ renderHome = true } = {}) {
+  if (state.sessionsLoading) return
+  state.sessionsLoading = true
+  try {
+    const sessions = await listClassSessions()
+    state.sessions = Array.isArray(sessions) ? sessions : []
+    state.sessionsLoaded = true
+  } catch {
+    state.sessions = []
+    state.sessionsLoaded = true
+  } finally {
+    state.sessionsLoading = false
+  }
+  if (renderHome && state.unlocked && state.step === 'upload') render()
+}
+
+async function reloadCurrentClassMatrix() {
+  const classId = state.classId || getClassId()
+  if (!classId) return
+  try {
+    const session = await getClassSession(classId, state.groupKey || '')
+    if (!session?.workbook?.flights?.length) return
+    state.workbook = session.workbook
+    state.groupKey = session.groupKey || state.groupKey
+    state.fileName = session.fileName || session.workbook.fileLabel || state.fileName
+    if (state.step === 'schedule' || state.step === 'task') {
+      await preloadFlightRecords()
+    }
+    render()
+  } catch {
+    /* keep the in-memory matrix */
+  }
+}
+
+async function selectClassSession(classId, groupKey = '', squadronId = '') {
+  const id = String(classId || '').trim().toUpperCase()
+  if (!id) return
+  try {
+    const session = await getClassSession(id, groupKey)
+    if (!session?.workbook?.flights?.length) {
+      throw new Error('No Data Entry Matrix is loaded for that class yet.')
+    }
+    const squadrons = squadronsInFlights(session.workbook.flights)
+    const nextSquadron =
+      squadrons.find((s) => s.id === squadronId)?.id || (squadrons.length === 1 ? squadrons[0].id : '')
+    setClassId(id)
+    disconnectFlightLive()
+    setState({
+      classId: id,
+      groupKey: session.groupKey || groupKey || matrixGroupKey(squadrons),
+      workbook: session.workbook,
+      fileName: session.fileName || session.workbook.fileLabel || '',
+      step: nextSquadron ? 'flight' : 'squadron',
+      squadronId: nextSquadron || null,
+      flightId: null,
+      activeTask: null,
+      menuOpen: false,
+      returnStep: nextSquadron ? 'flight' : 'squadron',
+      taskRecord: null,
+      recordCache: {},
+      error: '',
+      statusMessage: nextSquadron
+        ? `Class ${id} · ${matrixGroupLabel(squadrons)} · ${squadrons.find((s) => s.id === nextSquadron)?.name || nextSquadron}`
+        : `Class ${id} · ${matrixGroupLabel(squadrons)}`,
+    })
+  } catch (err) {
+    setState({
+      error: err.message || 'Could not open that class session.',
+      menuOpen: false,
+    })
+  }
+}
+
+async function handleMatrixUpload(file) {
   if (!file) return
   const okType =
     /\.xlsx?$/i.test(file.name) ||
@@ -509,7 +866,7 @@ async function handleFile(file) {
     file.type.includes('excel')
 
   if (!okType) {
-    setState({ error: 'Please upload an Excel workbook (.xlsx).' })
+    setState({ error: 'Please upload an Excel workbook (.xlsx).', menuOpen: false })
     return
   }
 
@@ -517,72 +874,49 @@ async function handleFile(file) {
     const buffer = await file.arrayBuffer()
     const workbook = parseProjectXWorkbook(buffer)
     workbook.fileLabel = file.name
-    const classReady = Boolean(state.classId || getClassId())
+    const detected = squadronsInFlights(workbook.flights)
+    const pairLabel = matrixGroupLabel(detected)
+    const groupKey = matrixGroupKey(detected)
+    if (!detected.length) {
+      throw new Error('Could not recognize any SOS squadrons in that matrix.')
+    }
+    const entered = window.prompt(
+      `This matrix is for ${pairLabel}.\nEnter the class name (example: 26G):`,
+      state.classId || getClassId() || '',
+    )
+    if (!entered || !entered.trim()) {
+      setState({ menuOpen: false, statusMessage: 'Matrix load cancelled.' })
+      return
+    }
+    const classId = String(entered.trim()).toUpperCase()
+    const saved = await saveClassSession(classId, { fileName: file.name, workbook })
+    await refreshClassSessions({ renderHome: false })
+    const savedKey = saved?.groupKey || groupKey
+    const switchNow = state.step === 'upload' || !state.workbook
+    const sameMatrix =
+      String(state.classId || '').toUpperCase() === classId &&
+      String(state.groupKey || '') === savedKey
+    if (switchNow || sameMatrix) setClassId(classId)
     setState({
-      workbook,
-      fileName: file.name,
-      error: '',
-      step: classReady ? 'squadron' : 'class-profile',
-      squadronId: null,
-      flightId: null,
-      activeTask: null,
+      classId: switchNow || sameMatrix ? classId : state.classId,
+      groupKey: switchNow || sameMatrix ? savedKey : state.groupKey,
+      workbook: sameMatrix || switchNow ? workbook : state.workbook,
+      fileName: sameMatrix || switchNow ? file.name : state.fileName,
       menuOpen: false,
-      resourceVersion: null,
-      resourceCode: null,
-      returnStep: classReady ? 'squadron' : 'class-profile',
-      classId: getClassId() || state.classId,
-      taskRecord: null,
-      recordCache: {},
-      statusMessage: '',
+      error: '',
+      statusMessage: `Loaded ${pairLabel} for class ${classId}. Instructors can tap their squadron on the home screen.`,
     })
+    if (sameMatrix && (state.step === 'schedule' || state.step === 'task')) {
+      await preloadFlightRecords()
+      render()
+    }
   } catch (err) {
     console.error(err)
     setState({
-      error: err.message || 'Could not read that workbook.',
-      workbook: null,
-      step: 'upload',
-      activeTask: null,
+      error: err.message || 'Could not load that workbook.',
       menuOpen: false,
     })
   }
-}
-
-function bindUpload(root) {
-  const zone = root.querySelector('#upload-zone')
-  const input = root.querySelector('#file-input')
-  if (!zone || !input) return
-
-  const openPicker = () => input.click()
-  zone.addEventListener('click', openPicker)
-  zone.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter' || e.key === ' ') {
-      e.preventDefault()
-      openPicker()
-    }
-  })
-
-  input.addEventListener('change', () => {
-    const file = input.files?.[0]
-    handleFile(file)
-  })
-
-  ;['dragenter', 'dragover'].forEach((evt) => {
-    zone.addEventListener(evt, (e) => {
-      e.preventDefault()
-      zone.classList.add('dragover')
-    })
-  })
-  ;['dragleave', 'drop'].forEach((evt) => {
-    zone.addEventListener(evt, (e) => {
-      e.preventDefault()
-      zone.classList.remove('dragover')
-    })
-  })
-
-  zone.addEventListener('drop', (e) => {
-    const file = e.dataTransfer?.files?.[0]
-    handleFile(file)
-  })
 }
 
 function topBar(extraActions = '') {
@@ -634,17 +968,33 @@ function renderSideMenu() {
           <span class="side-menu-link-title">${escapeHtml(themeLabel)}</span>
           <span class="side-menu-link-meta">${escapeHtml(themeMeta)}</span>
         </button>
-        <p class="side-menu-section">Class profile</p>
-        <button type="button" class="side-menu-link" data-action="set-class">
-          <span class="side-menu-link-title">${state.classId ? escapeHtml(state.classId) : 'Set class'}</span>
-          <span class="side-menu-link-meta">Class name like 26G</span>
+        <p class="side-menu-section">Class session</p>
+        <button type="button" class="side-menu-link" data-action="load-matrix">
+          <span class="side-menu-link-title">Load data entry matrix</span>
+          <span class="side-menu-link-meta">Two files per class, two squadrons each</span>
         </button>
-        <p class="side-menu-note">Progress auto-saves in this browser. Use Finalize and Flight Report to download backups.</p>
-        <button type="button" class="side-menu-link" data-action="restore-backup">
-          <span class="side-menu-link-title">Restore backup</span>
-          <span class="side-menu-link-meta">Reload a Finalize .json if data is lost</span>
+        <input id="matrix-upload-input" class="sr-only" type="file" accept=".xlsx,.xls,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel" tabindex="-1" />
+        <button type="button" class="side-menu-link" data-action="choose-class">
+          <span class="side-menu-link-title">${state.classId ? escapeHtml(state.classId) : 'Choose class'}</span>
+          <span class="side-menu-link-meta">${
+            state.classId
+              ? 'Switch class session'
+              : 'Select a class already loaded'
+          }</span>
         </button>
-        <input id="restore-backup-input" class="sr-only" type="file" accept="application/json,.json" tabindex="-1" />
+        <p class="side-menu-note">${
+          apiEnabled()
+            ? 'Load two matrices per class (for example Bulls & Tigers, then Knights & Centurions). Instructors tap their squadron on the home screen. Progress syncs live across devices.'
+            : 'Load two matrices per class (for example Bulls & Tigers, then Knights & Centurions). Instructors tap their squadron on the home screen.'
+        }</p>
+        <button type="button" class="side-menu-link" data-action="open-standings">
+          <span class="side-menu-link-title">Graph</span>
+          <span class="side-menu-link-meta">Squadron complete vs incomplete standings</span>
+        </button>
+        <button type="button" class="side-menu-link" data-action="open-settings">
+          <span class="side-menu-link-title">Settings</span>
+          <span class="side-menu-link-meta">Backup, restore, and reset data</span>
+        </button>
         <p class="side-menu-section">TASK Resources</p>
         <button type="button" class="side-menu-link" data-resource-version="A">
           <span class="side-menu-link-title">Version A</span>
@@ -685,13 +1035,71 @@ function renderLock() {
   `
 }
 
+function renderMatrixGroups() {
+  const sessions = state.sessions || []
+  const byClass = new Map()
+  for (const session of sessions) {
+    const classId = session.classId
+    if (!byClass.has(classId)) byClass.set(classId, [])
+    byClass.get(classId).push(session)
+  }
+  if (!byClass.size) return ''
+
+  return [...byClass.entries()]
+    .map(([classId, groups]) => {
+      const cards = groups
+        .map((session) => {
+          const usable = (session.squadronIds || [])
+            .map((id) => SQUADRONS.find((s) => s.id === id))
+            .filter(Boolean)
+          const pair = matrixGroupLabel(usable)
+          const buttons = usable
+            .map(
+              (sq) => `
+              <button
+                type="button"
+                class="matrix-squadron-btn"
+                data-action="select-squadron-matrix"
+                data-class-id="${escapeHtml(classId)}"
+                data-group-key="${escapeHtml(session.groupKey || '')}"
+                data-squadron-id="${escapeHtml(sq.id)}"
+                style="--accent:${sq.accent}"
+              >
+                <img src="${asset(sq.logo)}" alt="${escapeHtml(sq.name)} squadron logo" />
+                <span class="name">${escapeHtml(sq.name)}</span>
+                <span class="unit">${escapeHtml(sq.unit)}</span>
+              </button>
+            `,
+            )
+            .join('')
+          return `
+            <article class="matrix-card">
+              <div class="matrix-card-head">
+                <p class="matrix-pair">${escapeHtml(pair)}</p>
+                <p class="matrix-count">${session.flightCount || 0} flights</p>
+              </div>
+              <div class="matrix-squadron-grid">${buttons || `<p class="empty-phase">No recognized squadrons in ${escapeHtml(session.fileName || 'this file')}.</p>`}</div>
+            </article>
+          `
+        })
+        .join('')
+      return `
+        <section class="class-matrix-block">
+          <h3 class="class-matrix-title">${escapeHtml(classId)}</h3>
+          <div class="matrix-card-list">${cards}</div>
+        </section>
+      `
+    })
+    .join('')
+}
+
 function renderUpload() {
-  const currentClass = state.classId || getClassId()
-  const classReady = Boolean(currentClass)
-  const lastSession = readLastSession()
+  const lastSession = visibleLastSession()
   const resumeLabel = lastSession
     ? `Return to last schedule · ${lastSession.classId} / ${lastSession.flightId}`
     : ''
+  const sessions = state.sessions || []
+  const matrixGroups = renderMatrixGroups()
   return `
     <div class="shell">
       ${topBar()}
@@ -699,11 +1107,7 @@ function renderUpload() {
         <div class="hero-copy">
           <span class="eyebrow" style="color:var(--af-gold);font-family:var(--font-display);letter-spacing:.22em;text-transform:uppercase;font-size:.8rem;font-weight:600">United States Air Force</span>
           <h1>Project X</h1>
-          <p class="lede">${
-            classReady
-              ? `Class <strong>${escapeHtml(currentClass)}</strong> is ready. Upload the SOS flight matrix, then select squadron and flight.`
-              : 'Start a new class session, upload the SOS flight matrix, then select the flight you will instruct.'
-          }</p>
+          <p class="lede">Tap your squadron. Each class has two matrices running at the same time — for example Bulls &amp; Tigers, and Knights &amp; Centurions.</p>
           <div class="hero-meta">
             <span>Phase I · Day 1</span>
             <span>Phase II · Day 2</span>
@@ -718,34 +1122,16 @@ function renderUpload() {
           </div>`
               : ''
           }
-          ${
-            classReady
-              ? ''
-              : `<div class="hero-actions">
-            <button type="button" class="btn ${lastSession ? '' : 'btn-primary'} hero-start-btn" data-action="start-new-class">
-              Start new class
-            </button>
-          </div>`
-          }
         </div>
         <div class="upload-panel">
-          <h2 class="upload-panel-title">${classReady ? 'Upload Data Entry Matrix' : 'Or upload matrix first'}</h2>
-          <div
-            class="upload-zone"
-            id="upload-zone"
-            role="button"
-            tabindex="0"
-            aria-label="Upload Project X Excel workbook"
-          >
-            <h2>${classReady ? `Upload for ${escapeHtml(currentClass)}` : 'Upload Data Entry Matrix'}</h2>
-            <p class="upload-hint-desktop">Drop the SOS .xlsx here, or tap to browse</p>
-            <p class="upload-hint-mobile">Tap to choose the SOS .xlsx from your device</p>
-            <input id="file-input" type="file" accept=".xlsx,.xls,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel" />
-          </div>
+          <h2 class="upload-panel-title">Class sessions</h2>
           ${
-            classReady
-              ? `<button type="button" class="btn hero-restart-btn" data-action="start-new-class">Start a different class</button>`
-              : ''
+            sessions.length
+              ? `<div class="class-matrix-list">${matrixGroups}</div>`
+              : `<div class="upload-zone upload-zone-static">
+            <h2>${state.sessionsLoaded ? 'No class matrix loaded' : 'Loading class sessions…'}</h2>
+            <p>Open the menu and choose <strong>Load data entry matrix</strong>. Load both squadron-pair files for the class.</p>
+          </div>`
           }
           ${state.statusMessage && state.step === 'upload' ? `<p class="status-message">${escapeHtml(state.statusMessage)}</p>` : ''}
           ${state.error ? `<p class="error" role="alert">${escapeHtml(state.error)}</p>` : ''}
@@ -753,10 +1139,8 @@ function renderUpload() {
       </section>
       <p class="footer-note">${
         lastSession
-          ? 'Refresh-safe: use Return to last schedule to pick up where you left off, or upload a matrix for a new session.'
-          : classReady
-            ? 'Next: choose squadron, then the flight for this class session'
-            : 'Recommended: Start new class → name the class → upload matrix → pick squadron and flight'
+          ? 'Refresh-safe: return to last schedule, or tap your squadron above.'
+          : 'Course director: load both matrices from the menu. Instructors: tap your squadron, then pick the flight.'
       }</p>
     </div>
   `
@@ -775,7 +1159,11 @@ function renderClassProfile() {
       <div class="section-head">
         <span class="eyebrow" style="color:var(--af-gold);font-family:var(--font-display);letter-spacing:.22em;text-transform:uppercase;font-size:.8rem;font-weight:600">New class session · Step 1</span>
         <h1>Identify class</h1>
-        <p>Enter the class name, then upload the matrix and pick your flight. Progress auto-saves in this browser — use Finalize and Flight Report to download backups.</p>
+        <p>Enter the class name, then pick your flight. ${
+          apiEnabled()
+            ? 'Progress syncs live across devices — use Settings for backups and Flight Report for phase downloads.'
+            : 'Progress auto-saves in this browser — use Settings for backups and Flight Report for phase downloads.'
+        }</p>
       </div>
       <form id="class-profile-form" class="class-profile-panel" autocomplete="off">
         <label class="lock-label" for="class-id-input">Class name</label>
@@ -795,7 +1183,7 @@ function renderClassProfile() {
         ${state.statusMessage && state.step === 'class-profile' ? `<p class="status-message class-profile-status">${escapeHtml(state.statusMessage)}</p>` : ''}
         ${state.error ? `<p class="error" role="alert">${escapeHtml(state.error)}</p>` : ''}
         <button type="submit" class="btn btn-primary lock-submit">
-          ${hasWorkbook ? 'Continue to squadrons' : 'Continue to upload'}
+          ${hasWorkbook ? 'Continue to squadrons' : 'Continue'}
         </button>
       </form>
     </div>
@@ -806,10 +1194,11 @@ function renderSquadron() {
   const flights = state.workbook?.flights || []
   const actions = `
     <span class="file-chip" title="${escapeHtml(state.fileName)}">${escapeHtml(state.fileName)}</span>
-    <button type="button" class="btn" data-action="reset">New upload</button>
+    <button type="button" class="btn" data-action="reset">Change class</button>
   `
 
-  const cards = SQUADRONS.map((sq) => {
+  const present = squadronsInFlights(flights)
+  const cards = (present.length ? present : SQUADRONS).map((sq) => {
     const count = flightsForSquadron(flights, sq.id).length
     const disabled = count === 0
     return `
@@ -832,9 +1221,9 @@ function renderSquadron() {
     <div class="shell">
       ${topBar(actions)}
       <div class="section-head">
-        <span class="eyebrow" style="color:var(--af-gold);font-family:var(--font-display);letter-spacing:.22em;text-transform:uppercase;font-size:.8rem;font-weight:600">Class ${escapeHtml(state.classId || '')} · Step 3</span>
+        <span class="eyebrow" style="color:var(--af-gold);font-family:var(--font-display);letter-spacing:.22em;text-transform:uppercase;font-size:.8rem;font-weight:600">Class ${escapeHtml(state.classId || '')} · ${escapeHtml(matrixGroupLabel(squadronsInFlights(flights)))}</span>
         <h1>Select your squadron</h1>
-        <p>Choose the student squadron you are instructing. Next you’ll pick the flight for this class session.</p>
+        <p>This matrix is for ${escapeHtml(matrixGroupLabel(squadronsInFlights(flights)))}. Choose the squadron you are instructing, then pick the flight.</p>
       </div>
       <div class="squadron-grid">${cards}</div>
     </div>
@@ -845,7 +1234,7 @@ function renderFlight() {
   const sq = selectedSquadron()
   const flights = flightsForSquadron(state.workbook?.flights || [], state.squadronId)
   const actions = `
-    <button type="button" class="btn" data-action="reset">New upload</button>
+    <button type="button" class="btn" data-action="reset">Change class</button>
   `
 
   const options = flights
@@ -921,7 +1310,7 @@ function renderSchedule() {
   const flight = selectedFlight()
   const students = currentFlightStudents()
   const actions = `
-    <button type="button" class="btn" data-action="reset">New upload</button>
+    <button type="button" class="btn" data-action="reset">Change class</button>
   `
 
   return `
@@ -932,7 +1321,11 @@ function renderSchedule() {
   <div>
           <span class="eyebrow" style="color:var(--af-gold);font-family:var(--font-display);letter-spacing:.22em;text-transform:uppercase;font-size:.8rem;font-weight:600">${escapeHtml(sq.unit)} · ${escapeHtml(sq.motto)}</span>
           <h1>Flight ${escapeHtml(flight.displayId)}</h1>
-          <p class="sub">Tap a task to grade, log penalties, and add comments. Progress auto-saves in this browser. On each task page, a backup file downloads every 2 minutes when data changes. Use Finalize for an immediate backup; download each phase report from the Phase I / Phase II sections below.</p>
+          <p class="sub">Tap a task to grade, log penalties, and add comments. ${
+            apiEnabled()
+              ? 'Progress syncs live across devices.'
+              : 'Progress auto-saves in this browser.'
+          } Download a backup from Settings; download each phase PDF from the Phase I / Phase II sections below.</p>
         </div>
       </div>
 
@@ -951,6 +1344,23 @@ function renderSchedule() {
               </ul>`
             : `<p class="students-dropdown-empty">No student names entered yet.</p>`
         }
+        ${
+          currentFlightLoadouts().length
+            ? `<ul class="students-dropdown-list loadout-summary-list">
+                ${currentFlightLoadouts()
+                  .map((item) => {
+                    const leader = students.find((s) => s.id === item.leaderId)
+                    const names = item.studentIds
+                      .map((id) => students.find((s) => s.id === id)?.name)
+                      .filter(Boolean)
+                    return `<li><strong>${escapeHtml(item.taskCode)}</strong>${
+                      leader ? ` · Leader ${escapeHtml(leader.name)}` : ''
+                    }${names.length ? ` · ${escapeHtml(names.join(', '))}` : ''}</li>`
+                  })
+                  .join('')}
+              </ul>`
+            : ''
+        }
       </details>
 
       <section class="phase-block">
@@ -963,7 +1373,7 @@ function renderSchedule() {
         </header>
         ${renderTaskRail(flight.phase1, 'phase1')}
         <button type="button" class="btn btn-primary btn-flight-report" data-action="download-flight-report" data-phase="1">
-          Download Phase I Report
+          Download Phase I PDF
         </button>
       </section>
 
@@ -977,7 +1387,7 @@ function renderSchedule() {
         </header>
         ${renderTaskRail(flight.phase2, 'phase2')}
         <button type="button" class="btn btn-primary btn-flight-report" data-action="download-flight-report" data-phase="2">
-          Download Phase II Report
+          Download Phase II PDF
         </button>
       </section>
       ${state.statusMessage && state.step === 'schedule' ? `<p class="status-message schedule-status">${escapeHtml(state.statusMessage)}</p>` : ''}
@@ -1053,7 +1463,7 @@ function renderTask() {
     timerPaused ||
     record?.durationMs != null
   const actions = `
-    <button type="button" class="btn" data-action="reset">New upload</button>
+    <button type="button" class="btn" data-action="reset">Change class</button>
   `
 
   return `
@@ -1074,6 +1484,7 @@ function renderTask() {
                 }
               </h1>
               <p class="sub">Order ${task.order ?? '—'} · Auto-saves in this browser</p>
+              ${renderTaskLoadoutLine(task.task)}
               ${
                 note
                   ? `<button type="button" class="btn btn-resource btn-resource-top" data-open-notetaker="${note.code}">Open TASK Resource</button>`
@@ -1085,7 +1496,11 @@ function renderTask() {
 
         <section class="task-section task-section-center task-timer-sticky" aria-labelledby="task-timer-heading">
           <p class="grade-label" id="task-timer-heading">Task timer</p>
-          <p class="timer-display" id="task-timer-display">${escapeHtml(formatDuration(elapsedMs))}</p>
+          <div class="timer-readout">
+            <button type="button" class="btn-timer-nudge" data-action="nudge-timer" data-delta="-1" aria-label="Decrease timer by one second">−</button>
+            <p class="timer-display" id="task-timer-display">${escapeHtml(formatDuration(elapsedMs))}</p>
+            <button type="button" class="btn-timer-nudge" data-action="nudge-timer" data-delta="1" aria-label="Increase timer by one second">+</button>
+          </div>
           <div class="timer-actions">
             <button type="button" class="btn btn-timer" data-action="start-timer" ${timerRunning ? 'disabled' : ''}>
               ${timerPaused ? 'Resume timer' : 'Start timer'}
@@ -1147,6 +1562,18 @@ function renderTask() {
                           <span class="recorded-when">${escapeHtml(formatTimerAt(p))}</span>
                         </div>
                         <div class="recorded-item-actions">
+                          <label class="penalty-switch">
+                            <span class="sr-only">Switch penalty</span>
+                            <select class="penalty-switch-select" data-switch-penalty="${escapeHtml(p.id || '')}" aria-label="Switch penalty">
+                              ${penaltyOptions
+                                .map((opt, optIndex) => {
+                                  const optText = opt.detail || opt.label
+                                  const selected = optText === p.text ? 'selected' : ''
+                                  return `<option value="${optIndex}" ${selected}>${escapeHtml(opt.label || opt.detail)}</option>`
+                                })
+                                .join('')}
+                            </select>
+                          </label>
                           ${
                             secs
                               ? `<button type="button" class="btn btn-penalty-timer" data-start-penalty-timer="${escapeHtml(p.id || '')}" data-penalty-seconds="${secs}" ${timing ? 'disabled' : ''}>
@@ -1220,9 +1647,9 @@ function renderTask() {
         <section class="task-section" aria-labelledby="task-finalize-heading">
           <p class="grade-label" id="task-finalize-heading">Backup</p>
           <button type="button" class="btn btn-finalize" data-action="finalize-task" ${canFinalize ? '' : 'disabled'}>
-            Finalize &amp; download backup
+            Finalize
           </button>
-          <p class="finalize-hint">While you stay on this task page, a backup downloads automatically every 2 minutes when scoring data changes. Finalize also downloads now and returns to the schedule. Use Restore backup in the menu if anything is lost.</p>
+          <p class="finalize-hint">Finalize returns to the schedule. Scoring is already saved. Download or restore a backup from Settings in the menu.</p>
           ${state.statusMessage ? `<p class="status-message">${escapeHtml(state.statusMessage)}</p>` : ''}
         </section>
       </div>
@@ -1289,26 +1716,45 @@ function renderRubric(rubric) {
 function renderCommentSection(kind, title, placeholder, comments) {
   const headingId = `task-comments-${kind}-heading`
   const list = Array.isArray(comments) ? comments : []
-  const students = kind === 'student' ? currentFlightStudents() : []
+  const task = activeTaskRecord()
+  const picker = kind === 'student' ? commentStudentsForTask(task?.task) : { students: [], leaderId: '' }
+  const students = picker.students
+  const defaultStudentId = picker.leaderId || ''
   const studentPicker =
     kind === 'student'
       ? `<label class="student-comment-picker">
-          <span>Student (optional)</span>
+          <span>Student${picker.leaderId ? ' (defaults to leader)' : ' (optional)'}</span>
           <select id="task-comment-student-select" class="student-select">
-            <option value="">Whole flight / none</option>
+            <option value="" ${defaultStudentId ? '' : 'selected'}>Whole flight / none</option>
             ${students
               .map(
                 (s) =>
-                  `<option value="${escapeHtml(s.id)}">${escapeHtml(s.name)}</option>`,
+                  `<option value="${escapeHtml(s.id)}" ${
+                    s.id === defaultStudentId ? 'selected' : ''
+                  }>${escapeHtml(s.name)}${s.id === picker.leaderId ? ' (leader)' : ''}</option>`,
               )
               .join('')}
           </select>
         </label>`
       : ''
+  const quickComments =
+    kind === 'student'
+      ? `<div class="quick-comment-list" role="group" aria-label="Quick comments">
+          ${QUICK_STUDENT_COMMENTS.map(
+            (item, index) => `
+            <button type="button" class="quick-comment-btn" data-action="quick-comment" data-quick-index="${index}">
+              ${escapeHtml(item.text)}${
+                item.hint ? `<span class="quick-comment-hint">${escapeHtml(item.hint)}</span>` : ''
+              }
+            </button>`,
+          ).join('')}
+        </div>`
+      : ''
   return `
     <section class="task-section" aria-labelledby="${headingId}" data-comment-section="${kind}">
       <p class="grade-label" id="${headingId}">${escapeHtml(title)}</p>
       ${studentPicker}
+      ${quickComments}
       <textarea id="task-comment-${kind}" class="comment-input" rows="3" placeholder="${escapeHtml(placeholder)}"></textarea>
       <button type="button" class="btn btn-primary btn-comment-submit" data-action="submit-comment" data-comment-kind="${kind}">Submit comment</button>
       ${
@@ -1378,6 +1824,244 @@ function renderResourcesList() {
         <p>Select a task image to view the full TASK Resource.</p>
       </div>
       <div class="resource-grid">${cards}</div>
+    </div>
+  `
+}
+
+function openSettings() {
+  setState({
+    returnStep: rememberReturnStep(),
+    step: 'settings',
+    menuOpen: false,
+    error: '',
+  })
+}
+
+async function downloadBackupFromSettings() {
+  try {
+    const result = await downloadAppBackup()
+    setState({
+      error: '',
+      statusMessage: `Backup saved: ${result.filename} (${result.sessionCount} class session${
+        result.sessionCount === 1 ? '' : 's'
+      }, ${result.taskCount} task${result.taskCount === 1 ? '' : 's'}).`,
+    })
+  } catch (err) {
+    setState({
+      error: err.message || 'Could not create backup.',
+      statusMessage: '',
+    })
+  }
+}
+
+async function downloadCsvFromSettings() {
+  try {
+    const result = await downloadSquadronCsv()
+    setState({
+      error: '',
+      statusMessage: `CSV saved: ${result.filename} (${result.squadronCount} squadron tab${
+        result.squadronCount === 1 ? '' : 's'
+      }, ${result.flightCount} flight${result.flightCount === 1 ? '' : 's'}).`,
+    })
+  } catch (err) {
+    setState({
+      error: err.message || 'Could not create CSV.',
+      statusMessage: '',
+    })
+  }
+}
+
+function renderSettings() {
+  return `
+    <div class="shell">
+      ${topBar()}
+      <div class="section-head">
+        <span class="eyebrow" style="color:var(--af-gold);font-family:var(--font-display);letter-spacing:.22em;text-transform:uppercase;font-size:.8rem;font-weight:600">Instructor tools</span>
+        <h1>Settings</h1>
+        <p>Download all scoring data, restore a backup, or wipe the app.</p>
+      </div>
+      <div class="settings-list">
+        <section class="settings-card">
+          <h2>Backup</h2>
+          <p>Download backup saves every class matrix, grade, comment, and roster as a JSON file. Download CSV opens in Excel with a tab per squadron and a Comments tab grouped by squadron and flight.</p>
+          <button type="button" class="btn btn-primary" data-action="download-backup">
+            Download backup
+          </button>
+          <button type="button" class="btn btn-primary" data-action="download-csv">
+            Download CSV
+          </button>
+          <button type="button" class="btn" data-action="restore-backup">
+            Restore backup
+          </button>
+          <input id="restore-backup-input" class="sr-only" type="file" accept="application/json,.json" tabindex="-1" />
+        </section>
+        <section class="settings-card settings-card-danger">
+          <h2>Reset</h2>
+          <p>Wipe matrices, grades, and rosters from every device. This cannot be undone.</p>
+          <button type="button" class="btn btn-danger" data-action="reset-all-data">
+            Reset all data
+          </button>
+        </section>
+        ${
+          state.statusMessage && state.step === 'settings'
+            ? `<p class="status-message">${escapeHtml(state.statusMessage)}</p>`
+            : ''
+        }
+        ${state.error ? `<p class="error" role="alert">${escapeHtml(state.error)}</p>` : ''}
+      </div>
+    </div>
+  `
+}
+
+async function openStandings() {
+  const preferred =
+    state.standingsClassId ||
+    state.classId ||
+    getClassId() ||
+    state.sessions[0]?.classId ||
+    ''
+  setState({
+    returnStep: rememberReturnStep(),
+    step: 'standings',
+    menuOpen: false,
+    standingsLoading: true,
+    standingsError: '',
+    standingsClassId: String(preferred || '').toUpperCase(),
+  })
+  await refreshStandings(preferred)
+}
+
+async function refreshStandings(classId = state.standingsClassId) {
+  state.standingsLoading = true
+  try {
+    if (!state.sessionsLoaded) await refreshClassSessions({ renderHome: false })
+    const classes = await loadStandings()
+    const classIds = Array.isArray(classes)
+      ? classes.map((item) => item.classId)
+      : []
+    const wanted = String(classId || state.classId || classIds[0] || '').toUpperCase()
+    const match = Array.isArray(classes)
+      ? classes.find((item) => item.classId === wanted) || classes[0] || { classId: wanted, squadrons: [] }
+      : classes
+    state.standingsClasses = classIds
+    state.standingsClassId = match.classId || wanted
+    state.standings = match
+    state.standingsLoading = false
+    state.standingsError = ''
+  } catch (err) {
+    state.standingsLoading = false
+    state.standingsError = err.message || 'Could not load squadron standings.'
+  }
+  if (state.step === 'standings') render()
+}
+
+function renderStandings() {
+  const current = state.standings
+  const ranked = rankSquadrons(current?.squadrons || [])
+  const leader = ranked[0] && ranked[0].tasks ? ranked[0] : null
+  const classChips = (state.standingsClasses || [])
+    .map(
+      (id) => `
+      <button
+        type="button"
+        class="standings-chip${id === state.standingsClassId ? ' is-active' : ''}"
+        data-action="standings-class"
+        data-class-id="${escapeHtml(id)}"
+      >${escapeHtml(id)}</button>
+    `,
+    )
+    .join('')
+
+  const chartRows = ranked
+    .map((sq, index) => {
+      return `
+        <div class="standings-chart-row">
+          <div class="standings-chart-label">
+            <span class="standings-rank">#${index + 1}</span>
+            <img src="${asset(sq.logo)}" alt="" />
+            <span>${escapeHtml(sq.name)}</span>
+          </div>
+          <div class="standings-chart-track" aria-hidden="true">
+            <span class="standings-chart-fill" style="width:${sq.completePct}%;background:${sq.accent}"></span>
+          </div>
+          <div class="standings-chart-pct">${formatPct(sq.completePct)}</div>
+        </div>
+      `
+    })
+    .join('')
+
+  const cards = ranked
+    .map((sq, index) => {
+      const completeWidth = sq.completePct
+      const incompleteWidth = sq.incompletePct
+      const remainingWidth = Math.max(0, 100 - completeWidth - incompleteWidth)
+      return `
+        <article class="standings-card${leader && leader.id === sq.id ? ' is-leader' : ''}">
+          <header class="standings-card-head">
+            <img src="${asset(sq.logo)}" alt="${escapeHtml(sq.name)} squadron logo" />
+            <div>
+              <p class="standings-card-rank">${index === 0 && leader ? 'Leading' : `Rank ${index + 1}`}</p>
+              <h2>${escapeHtml(sq.name)}</h2>
+              <p class="standings-card-unit">${escapeHtml(sq.unit)} · ${sq.flights} flight${sq.flights === 1 ? '' : 's'}</p>
+            </div>
+            <p class="standings-card-pct">${formatPct(sq.completePct)}</p>
+          </header>
+          <div class="standings-stack" role="img" aria-label="${escapeHtml(sq.name)} ${formatPct(sq.completePct)} complete, ${formatPct(sq.incompletePct)} incomplete">
+            <span class="is-complete" style="width:${completeWidth}%"></span>
+            <span class="is-incomplete" style="width:${incompleteWidth}%"></span>
+            <span class="is-remaining" style="width:${remainingWidth}%"></span>
+          </div>
+          <dl class="standings-stats">
+            <div><dt>Complete</dt><dd>${sq.complete} · ${formatPct(sq.completePct)}</dd></div>
+            <div><dt>Incomplete</dt><dd>${sq.incomplete} · ${formatPct(sq.incompletePct)}</dd></div>
+            <div><dt>Remaining</dt><dd>${sq.remaining} · ${formatPct(sq.remainingPct)}</dd></div>
+          </dl>
+        </article>
+      `
+    })
+    .join('')
+
+  const body = state.standingsLoading
+    ? `<div class="upload-zone upload-zone-static"><h2>Loading standings…</h2><p>Pulling complete and incomplete results for each squadron.</p></div>`
+    : state.standingsError
+      ? `<p class="error" role="alert">${escapeHtml(state.standingsError)}</p>`
+      : ranked.length
+        ? `
+          ${
+            leader
+              ? `<div class="standings-leader">
+                  <img src="${asset(leader.logo)}" alt="" />
+                  <div>
+                    <p class="eyebrow" style="color:var(--af-gold);font-family:var(--font-display);letter-spacing:.22em;text-transform:uppercase;font-size:.8rem;font-weight:600">Best complete rate</p>
+                    <h2>${escapeHtml(leader.name)} leading</h2>
+                    <p>${formatPct(leader.completePct)} complete · ${leader.complete} of ${leader.tasks} tasks · ${leader.incomplete} incomplete</p>
+                  </div>
+                </div>`
+              : ''
+          }
+          <section class="standings-chart-panel">
+            <h3>Complete rate</h3>
+            <div class="standings-chart">${chartRows}</div>
+            <p class="standings-legend">
+              <span class="is-complete">Complete</span>
+              <span class="is-incomplete">Incomplete</span>
+              <span class="is-remaining">Not yet graded</span>
+            </p>
+          </section>
+          <div class="standings-grid">${cards}</div>
+        `
+        : `<div class="upload-zone upload-zone-static"><h2>No squadron data yet</h2><p>Load a Data Entry Matrix for this class. Standings fill in as instructors grade tasks.</p></div>`
+
+  return `
+    <div class="shell">
+      ${topBar()}
+      <div class="section-head">
+        <span class="eyebrow" style="color:var(--af-gold);font-family:var(--font-display);letter-spacing:.22em;text-transform:uppercase;font-size:.8rem;font-weight:600">Live standings</span>
+        <h1>Squadron graph</h1>
+        <p>Compare complete and incomplete rates across squadrons. Highest percent complete is leading.</p>
+      </div>
+      ${classChips ? `<div class="standings-chips">${classChips}</div>` : ''}
+      ${body}
     </div>
   `
 }
@@ -1507,11 +2191,23 @@ function renderModal() {
 
   if (modal.type === 'students') {
     const names = Array.isArray(modal.names) && modal.names.length ? modal.names : ['']
+    const studentIds = Array.isArray(modal.studentIds) ? modal.studentIds : []
+    const loadouts =
+      Array.isArray(modal.loadouts) && modal.loadouts.length ? modal.loadouts : []
+    const scheduled = scheduleTaskOptions()
+    const draftStudents = names.map((name, i) => {
+      const trimmed = String(name || '').trim()
+      return {
+        id: studentIds[i] || `draft-${i}`,
+        name: trimmed || `Student ${i + 1}`,
+        blank: !trimmed,
+      }
+    })
     return `
       <div class="modal-backdrop" data-action="close-modal" role="presentation">
-        <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="modal-students-title" data-stop-modal>
-          <h2 id="modal-students-title">Enter Student Names</h2>
-          <p class="modal-lead">Add flight roster names. They appear on Phase I / Phase II reports.</p>
+        <div class="modal-card modal-card-wide" role="dialog" aria-modal="true" aria-labelledby="modal-students-title" data-stop-modal>
+          <h2 id="modal-students-title">Student names &amp; loadouts</h2>
+          <p class="modal-lead">Add the flight roster, then group students by task and mark a leader. You can edit this anytime.</p>
           <div class="student-name-list" id="student-name-list">
             ${names
               .map(
@@ -1519,7 +2215,7 @@ function renderModal() {
               <div class="student-name-row">
                 <label class="modal-field student-name-field">
                   <span>Student ${i + 1}</span>
-                  <input type="text" class="modal-input student-name-input" data-student-index="${i}" value="${escapeHtml(name)}" placeholder="Student name" autocomplete="name" />
+                  <input type="text" class="modal-input student-name-input" data-student-index="${i}" data-student-id="${escapeHtml(studentIds[i] || '')}" value="${escapeHtml(name)}" placeholder="Student name" autocomplete="name" />
                 </label>
                 <button type="button" class="btn-icon-delete" data-action="remove-student-row" data-student-index="${i}" aria-label="Delete student ${i + 1}" title="Delete student">
                   <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
@@ -1536,6 +2232,74 @@ function renderModal() {
             </button>
             <button type="button" class="btn btn-clear" data-action="clear-student-names">Clear all</button>
           </div>
+          <h3 class="loadout-heading">Task loadouts</h3>
+          <p class="modal-lead">Select the students on a task and identify the leader.</p>
+          <div class="loadout-list">
+            ${
+              loadouts.length
+                ? loadouts
+                    .map((item, loadoutIndex) => {
+                      const chosen = new Set(item.studentIds || [])
+                      return `
+                      <article class="loadout-card" data-loadout-card data-loadout-id="${escapeHtml(item.id || '')}">
+                        <div class="loadout-card-head">
+                          <label class="modal-field">
+                            <span>Task</span>
+                            <select class="modal-select" data-loadout-task>
+                              <option value="">Select a task…</option>
+                              ${scheduled
+                                .map(
+                                  (t) =>
+                                    `<option value="${escapeHtml(t.code)}" ${
+                                      String(item.taskCode || '').toUpperCase() === t.code
+                                        ? 'selected'
+                                        : ''
+                                    }>${escapeHtml(t.label)}</option>`,
+                                )
+                                .join('')}
+                            </select>
+                          </label>
+                          <button type="button" class="btn btn-clear" data-action="remove-loadout" data-loadout-index="${loadoutIndex}">Remove</button>
+                        </div>
+                        <fieldset class="modal-fieldset">
+                          <legend>Students in this group</legend>
+                          <div class="loadout-student-grid">
+                            ${draftStudents
+                              .filter((s) => !s.blank)
+                              .map(
+                                (s) => `
+                              <label class="choice-option">
+                                <input type="checkbox" data-loadout-student value="${escapeHtml(s.id)}" ${
+                                  chosen.has(s.id) ? 'checked' : ''
+                                } />
+                                <span>${escapeHtml(s.name)}</span>
+                              </label>`,
+                              )
+                              .join('') || '<p class="modal-lead">Add student names above first.</p>'}
+                          </div>
+                        </fieldset>
+                        <label class="modal-field">
+                          <span>Leader</span>
+                          <select class="modal-select" data-loadout-leader>
+                            <option value="">Select leader…</option>
+                            ${draftStudents
+                              .filter((s) => !s.blank && chosen.has(s.id))
+                              .map(
+                                (s) =>
+                                  `<option value="${escapeHtml(s.id)}" ${
+                                    s.id === item.leaderId ? 'selected' : ''
+                                  }>${escapeHtml(s.name)}</option>`,
+                              )
+                              .join('')}
+                          </select>
+                        </label>
+                      </article>`
+                    })
+                    .join('')
+                : `<p class="modal-lead">No loadouts yet. Add one after the roster names are in.</p>`
+            }
+          </div>
+          <button type="button" class="btn" data-action="add-loadout">Add loadout</button>
           <div class="modal-actions">
             <button type="button" class="btn" data-action="close-modal">Cancel</button>
             <button type="button" class="btn btn-primary" data-action="finish-student-names">Finish</button>
@@ -1660,9 +2424,44 @@ function openStudentNamesModal() {
     modal: {
       type: 'students',
       names: existing.length ? existing.map((s) => s.name) : [''],
+      studentIds: existing.length ? existing.map((s) => s.id) : [crypto.randomUUID()],
+      loadouts: currentFlightLoadouts(),
       error: '',
     },
   })
+}
+
+function readLoadoutDrafts() {
+  return [...app.querySelectorAll('[data-loadout-card]')].map((card) => ({
+    id: card.dataset.loadoutId || crypto.randomUUID(),
+    taskCode: String(card.querySelector('[data-loadout-task]')?.value || '')
+      .trim()
+      .toUpperCase(),
+    studentIds: [...card.querySelectorAll('[data-loadout-student]:checked')].map((el) =>
+      String(el.value),
+    ),
+    leaderId: String(card.querySelector('[data-loadout-leader]')?.value || ''),
+  }))
+}
+
+function readStudentIdInputs() {
+  return [...app.querySelectorAll('.student-name-input')].map(
+    (el) => el.dataset.studentId || crypto.randomUUID(),
+  )
+}
+
+function snapshotStudentModal(extra = {}) {
+  const names = readStudentNameInputs()
+  const studentIds = readStudentIdInputs()
+  while (studentIds.length < names.length) studentIds.push(crypto.randomUUID())
+  return {
+    ...state.modal,
+    names,
+    studentIds,
+    loadouts: readLoadoutDrafts(),
+    error: '',
+    ...extra,
+  }
 }
 
 function openInjuryModal() {
@@ -1756,8 +2555,10 @@ function bindModal() {
   app.querySelectorAll('[data-action="add-student-row"]').forEach((el) => {
     el.addEventListener('click', () => {
       const names = readStudentNameInputs()
+      const studentIds = readStudentIdInputs()
       names.push('')
-      setState({ modal: { ...state.modal, names, error: '' } })
+      studentIds.push(crypto.randomUUID())
+      setState({ modal: snapshotStudentModal({ names, studentIds }) })
       requestAnimationFrame(() => {
         const inputs = app.querySelectorAll('.student-name-input')
         const last = inputs[inputs.length - 1]
@@ -1770,21 +2571,28 @@ function bindModal() {
     el.addEventListener('click', () => {
       const index = Number(el.dataset.studentIndex)
       const names = readStudentNameInputs()
+      const studentIds = readStudentIdInputs()
       if (Number.isNaN(index) || index < 0 || index >= names.length) return
       names.splice(index, 1)
+      studentIds.splice(index, 1)
       setState({
-        modal: {
-          ...state.modal,
+        modal: snapshotStudentModal({
           names: names.length ? names : [''],
-          error: '',
-        },
+          studentIds: studentIds.length ? studentIds : [crypto.randomUUID()],
+        }),
       })
     })
   })
 
   app.querySelectorAll('[data-action="clear-student-names"]').forEach((el) => {
     el.addEventListener('click', () => {
-      setState({ modal: { ...state.modal, names: [''], error: '' } })
+      setState({
+        modal: snapshotStudentModal({
+          names: [''],
+          studentIds: [crypto.randomUUID()],
+          loadouts: [],
+        }),
+      })
       requestAnimationFrame(() => {
         const first = app.querySelector('.student-name-input')
         if (first) first.focus()
@@ -1792,39 +2600,109 @@ function bindModal() {
     })
   })
 
+  app.querySelectorAll('[data-action="add-loadout"]').forEach((el) => {
+    el.addEventListener('click', () => {
+      const loadouts = readLoadoutDrafts()
+      loadouts.push({
+        id: crypto.randomUUID(),
+        taskCode: '',
+        studentIds: [],
+        leaderId: '',
+      })
+      setState({ modal: snapshotStudentModal({ loadouts }) })
+    })
+  })
+
+  app.querySelectorAll('[data-action="remove-loadout"]').forEach((el) => {
+    el.addEventListener('click', () => {
+      const index = Number(el.dataset.loadoutIndex)
+      const loadouts = readLoadoutDrafts()
+      if (Number.isNaN(index) || index < 0 || index >= loadouts.length) return
+      loadouts.splice(index, 1)
+      setState({ modal: snapshotStudentModal({ loadouts }) })
+    })
+  })
+
+  app.querySelectorAll('[data-loadout-card]').forEach((card) => {
+    card.querySelectorAll('[data-loadout-student]').forEach((cb) => {
+      cb.addEventListener('change', () => {
+        const select = card.querySelector('[data-loadout-leader]')
+        if (!select) return
+        const kept = select.value
+        const checked = [...card.querySelectorAll('[data-loadout-student]:checked')]
+        select.innerHTML =
+          `<option value="">Select leader…</option>` +
+          checked
+            .map((input) => {
+              const name =
+                input.closest('label')?.querySelector('span')?.textContent || input.value
+              const selected = input.value === kept ? 'selected' : ''
+              return `<option value="${escapeHtml(input.value)}" ${selected}>${escapeHtml(name)}</option>`
+            })
+            .join('')
+        if (![...select.options].some((opt) => opt.value === kept)) select.value = ''
+      })
+    })
+  })
+
   app.querySelectorAll('[data-action="finish-student-names"]').forEach((el) => {
     el.addEventListener('click', () => {
-      const classId = requireClassId()
-      if (!classId) {
-        setState({
-          modal: { ...state.modal, error: 'Set a class profile before saving student names.' },
-        })
-        return
-      }
-      const names = readStudentNameInputs()
-        .map((n) => String(n || '').trim())
-        .filter(Boolean)
-      const existing = currentFlightStudents()
-      const byName = new Map(existing.map((s) => [s.name.toLowerCase(), s]))
-      const students = names.map((name) => {
-        const prev = byName.get(name.toLowerCase())
-        return prev ? { id: prev.id, name } : { id: crypto.randomUUID(), name }
-      })
-      try {
-        setFlightStudents(classId, state.flightId, students)
-        state.classId = classId
-        setState({
-          modal: null,
-          statusMessage:
-            students.length === 0
-              ? 'Cleared student names for this flight.'
-              : `Saved ${students.length} student name${students.length === 1 ? '' : 's'} for this flight.`,
-        })
-      } catch (err) {
-        setState({
-          modal: { ...state.modal, error: err.message || 'Could not save student names.' },
-        })
-      }
+      void (async () => {
+        const classId = requireClassId()
+        if (!classId) {
+          setState({
+            modal: { ...state.modal, error: 'Set a class profile before saving student names.' },
+          })
+          return
+        }
+        const nameInputs = [...app.querySelectorAll('.student-name-input')]
+        const students = nameInputs
+          .map((el) => ({
+            id: el.dataset.studentId || crypto.randomUUID(),
+            name: String(el.value || '').trim(),
+          }))
+          .filter((s) => s.name)
+        const keepIds = new Set(students.map((s) => s.id))
+        const loadouts = readLoadoutDrafts()
+          .filter((item) => item.taskCode)
+          .map((item) => {
+            const studentIds = item.studentIds.filter((id) => keepIds.has(id))
+            return {
+              ...item,
+              studentIds,
+              leaderId: studentIds.includes(item.leaderId) ? item.leaderId : '',
+            }
+          })
+        const taskCodes = loadouts.map((item) => item.taskCode)
+        if (new Set(taskCodes).size !== taskCodes.length) {
+          setState({
+            modal: {
+              ...snapshotStudentModal({ loadouts: readLoadoutDrafts() }),
+              error: 'Each loadout must be assigned to a different task.',
+            },
+          })
+          return
+        }
+        try {
+          await setFlightRoster(classId, state.flightId, { students, loadouts })
+          state.classId = classId
+          setState({
+            modal: null,
+            statusMessage:
+              students.length === 0
+                ? 'Cleared student names for this flight.'
+                : `Saved ${students.length} student${students.length === 1 ? '' : 's'}${
+                    loadouts.length
+                      ? ` and ${loadouts.length} loadout${loadouts.length === 1 ? '' : 's'}`
+                      : ''
+                  } for this flight.`,
+          })
+        } catch (err) {
+          setState({
+            modal: { ...state.modal, error: err.message || 'Could not save student names.' },
+          })
+        }
+      })()
     })
   })
 
@@ -1928,24 +2806,69 @@ function bindChrome() {
       setState({ step: 'resources-list', resourceCode: null, menuOpen: false }),
     )
   })
-  app.querySelectorAll('[data-action="set-class"]').forEach((el) => {
+  app.querySelectorAll('[data-action="choose-class"]').forEach((el) => {
     el.addEventListener('click', () => {
-      const entered = window.prompt(
-        'Enter the class name (example: 26G):',
-        state.classId || '26G',
+      resetToUpload()
+    })
+  })
+  app.querySelectorAll('[data-action="reset-all-data"]').forEach((el) => {
+    el.addEventListener('click', () => {
+      void handleResetAllData()
+    })
+  })
+  app.querySelectorAll('[data-action="load-matrix"]').forEach((el) => {
+    el.addEventListener('click', () => {
+      const input = app.querySelector('#matrix-upload-input')
+      if (!input) return
+      input.value = ''
+      input.click()
+    })
+  })
+  const matrixInput = app.querySelector('#matrix-upload-input')
+  if (matrixInput) {
+    matrixInput.addEventListener('change', () => {
+      const file = matrixInput.files?.[0]
+      if (!file) return
+      void handleMatrixUpload(file)
+    })
+  }
+  app.querySelectorAll('[data-action="select-class"]').forEach((el) => {
+    el.addEventListener('click', () => {
+      void selectClassSession(el.dataset.classId, el.dataset.groupKey || '')
+    })
+  })
+  app.querySelectorAll('[data-action="select-squadron-matrix"]').forEach((el) => {
+    el.addEventListener('click', () => {
+      void selectClassSession(
+        el.dataset.classId,
+        el.dataset.groupKey || '',
+        el.dataset.squadronId || '',
       )
-      if (!entered || !entered.trim()) return
-      const classId = setClassId(entered.trim())
-      setState({
-        classId,
-        menuOpen: false,
-        recordCache: {},
-        taskRecord: null,
-        statusMessage: `Class profile set to ${classId}`,
-      })
-      if (state.step === 'task' || state.step === 'schedule') {
-        bootstrapStepData()
-      }
+    })
+  })
+  app.querySelectorAll('[data-action="open-standings"]').forEach((el) => {
+    el.addEventListener('click', () => {
+      void openStandings()
+    })
+  })
+  app.querySelectorAll('[data-action="open-settings"]').forEach((el) => {
+    el.addEventListener('click', () => {
+      openSettings()
+    })
+  })
+  app.querySelectorAll('[data-action="download-backup"]').forEach((el) => {
+    el.addEventListener('click', () => {
+      void downloadBackupFromSettings()
+    })
+  })
+  app.querySelectorAll('[data-action="download-csv"]').forEach((el) => {
+    el.addEventListener('click', () => {
+      void downloadCsvFromSettings()
+    })
+  })
+  app.querySelectorAll('[data-action="standings-class"]').forEach((el) => {
+    el.addEventListener('click', () => {
+      void refreshStandings(el.dataset.classId)
     })
   })
   app.querySelectorAll('[data-action="restore-backup"]').forEach((el) => {
@@ -1963,17 +2886,24 @@ function bindChrome() {
       if (!file) return
       try {
         const result = await restoreFlightBackupFromFile(file)
-        state.classId = result.classId
+        state.classId = result.classId || state.classId
         state.recordCache = {}
+        const restored =
+          result.kind === 'app'
+            ? `Restored ${result.sessionCount} class session(s) and ${result.taskCount} task(s).`
+            : `Restored ${result.taskCount} task(s) for ${result.classId} / flight ${result.flightId}. Open that flight on the schedule to see grades.`
         setState({
           menuOpen: false,
-          statusMessage: `Restored ${result.taskCount} task(s) for ${result.classId} / flight ${result.flightId}. Open that flight on the schedule to see grades.`,
+          error: '',
+          statusMessage: restored,
         })
+        await refreshClassSessions({ renderHome: false })
         await bootstrapStepData()
       } catch (err) {
         setState({
           menuOpen: false,
-          statusMessage: err.message || 'Could not restore backup.',
+          error: err.message || 'Could not restore backup.',
+          statusMessage: '',
         })
       }
     })
@@ -2099,6 +3029,160 @@ function startTimerTick() {
   }, 250)
 }
 
+let timerPinCleanup = null
+
+function stopTimerViewportPin() {
+  if (typeof timerPinCleanup === 'function') timerPinCleanup()
+  timerPinCleanup = null
+}
+
+function startTimerViewportPin() {
+  stopTimerViewportPin()
+  const el = app.querySelector('.task-timer-sticky')
+  if (!el) return
+  const shell = el.closest('.shell') || el.parentElement
+  let spacer = app.querySelector('.task-timer-spacer')
+  if (!spacer) {
+    spacer = document.createElement('div')
+    spacer.className = 'task-timer-spacer'
+    el.insertAdjacentElement('afterend', spacer)
+  }
+  const clearPin = () => {
+    el.classList.remove('is-pinned', 'is-keyboard')
+    el.style.position = ''
+    el.style.top = ''
+    el.style.left = ''
+    el.style.width = ''
+    el.style.right = ''
+    el.style.maxHeight = ''
+    el.style.overflowY = ''
+    el.style.transform = ''
+    el.style.zIndex = ''
+    spacer.style.height = '0px'
+  }
+  const apply = () => {
+    if (!el.isConnected) return
+    const vv = window.visualViewport
+    const offsetTop = vv?.offsetTop || 0
+    const offsetLeft = vv?.offsetLeft || 0
+    const vvHeight = vv?.height || window.innerHeight
+    const layoutHeight = window.innerHeight || document.documentElement.clientHeight
+    const active = document.activeElement
+    const fieldFocused =
+      active instanceof HTMLElement && active.matches('input, textarea, select')
+    const keyboardOpen = fieldFocused || layoutHeight - vvHeight > 80
+    const homeTop = spacer.getBoundingClientRect().top
+    const needsPin = keyboardOpen || homeTop < offsetTop + 8
+    if (!needsPin) {
+      clearPin()
+      return
+    }
+    const shellRect = shell.getBoundingClientRect()
+    el.classList.add('is-pinned')
+    el.classList.toggle('is-keyboard', keyboardOpen)
+    el.style.position = 'fixed'
+    el.style.zIndex = '80'
+    el.style.top = '0px'
+    el.style.left = `${shellRect.left}px`
+    el.style.width = `${Math.max(0, shellRect.width)}px`
+    el.style.right = 'auto'
+    el.style.maxHeight = `${Math.max(96, vvHeight - 12)}px`
+    el.style.overflowY = 'auto'
+    el.style.transform = `translate3d(${offsetLeft}px, ${offsetTop + 6}px, 0)`
+    spacer.style.height = `${el.offsetHeight + 12}px`
+  }
+  apply()
+  requestAnimationFrame(apply)
+  const vv = window.visualViewport
+  const onFocus = (event) => {
+    const target = event.target
+    if (!(target instanceof HTMLElement)) return
+    if (!target.matches('input, textarea, select')) return
+    apply()
+    window.setTimeout(apply, 50)
+    window.setTimeout(apply, 300)
+    window.setTimeout(apply, 600)
+  }
+  vv?.addEventListener('resize', apply)
+  vv?.addEventListener('scroll', apply)
+  window.addEventListener('resize', apply)
+  window.addEventListener('scroll', apply, { passive: true })
+  window.addEventListener('focusin', onFocus)
+  timerPinCleanup = () => {
+    vv?.removeEventListener('resize', apply)
+    vv?.removeEventListener('scroll', apply)
+    window.removeEventListener('resize', apply)
+    window.removeEventListener('scroll', apply)
+    window.removeEventListener('focusin', onFocus)
+    if (el.isConnected) clearPin()
+  }
+}
+
+async function nudgeActiveTimer(deltaSeconds) {
+  const task = activeTaskRecord()
+  if (!task) return
+  const classId = requireClassId()
+  if (!classId) {
+    setState({ statusMessage: 'Set a class profile before adjusting the timer.' })
+    return
+  }
+  const record = await adjustTaskTimer(classId, state.flightId, task.task, deltaSeconds)
+  state.taskRecord = record
+  state.recordCache[cacheKey(task.task)] = record
+  state.classId = classId
+  const display = app.querySelector('#task-timer-display')
+  if (display) display.textContent = formatDuration(getTaskElapsedMs(record))
+  if (record.timerStartedAt) startTimerTick()
+}
+
+async function switchPenalty(penaltyId, optionIndex) {
+  const task = activeTaskRecord()
+  if (!task || !penaltyId) return
+  const classId = requireClassId()
+  if (!classId) return
+  const options = penaltiesForTask(task.task)
+  const penalty = options[Number(optionIndex)]
+  if (!penalty) return
+  const text = penalty.detail || penalty.label
+  const seconds =
+    typeof penalty.seconds === 'number' && penalty.seconds > 0 ? penalty.seconds : null
+  const running = penaltyTimers.get(penaltyId)
+  const startedAt = running?.startedAt
+  const elapsedSec =
+    running && Number.isFinite(startedAt)
+      ? Math.max(0, (Date.now() - startedAt) / 1000)
+      : 0
+  const record = await updateTaskPenalty(classId, state.flightId, task.task, penaltyId, {
+    text,
+    seconds,
+  })
+  state.taskRecord = record
+  state.recordCache[cacheKey(task.task)] = record
+  state.classId = classId
+  state.statusMessage = `Penalty switched for ${task.task}`
+  if (running) stopPenaltyCountdown(penaltyId)
+  render()
+  if (!running) return
+  if (seconds) {
+    const remaining = Math.max(0, seconds - elapsedSec)
+    if (remaining > 0) {
+      startPenaltyCountdown(penaltyId, remaining, { startedAt })
+    } else {
+      const selectorId =
+        typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+          ? CSS.escape(penaltyId)
+          : String(penaltyId).replace(/"/g, '\\"')
+      const label = app.querySelector(`[data-penalty-countdown="${selectorId}"]`)
+      if (label) label.textContent = '0s'
+      const btn = app.querySelector(`[data-start-penalty-timer="${selectorId}"]`)
+      if (btn) {
+        btn.disabled = false
+        btn.textContent = 'Start timer'
+      }
+    }
+  }
+}
+
 async function savePenalty(index) {
   const task = activeTaskRecord()
   if (!task) return
@@ -2140,7 +3224,7 @@ async function saveComment(kind = 'student') {
     const select = app.querySelector('#task-comment-student-select')
     const studentId = select?.value || ''
     if (studentId) {
-      const student = currentFlightStudents().find((s) => s.id === studentId)
+      const student = commentStudentsForTask(task.task).students.find((s) => s.id === studentId)
       if (student) {
         meta = { studentId: student.id, studentName: student.name }
       }
@@ -2329,6 +3413,25 @@ function bindTaskActions() {
   app.querySelectorAll('[data-action="restart-timer"]').forEach((el) => {
     el.addEventListener('click', () => restartActiveTimer())
   })
+  app.querySelectorAll('[data-action="nudge-timer"]').forEach((el) => {
+    el.addEventListener('click', () => {
+      void nudgeActiveTimer(Number(el.dataset.delta))
+    })
+  })
+  app.querySelectorAll('[data-switch-penalty]').forEach((el) => {
+    el.addEventListener('change', () => {
+      void switchPenalty(el.dataset.switchPenalty, el.value)
+    })
+  })
+  app.querySelectorAll('[data-action="quick-comment"]').forEach((el) => {
+    el.addEventListener('click', () => {
+      const item = QUICK_STUDENT_COMMENTS[Number(el.dataset.quickIndex)]
+      if (!item) return
+      const textarea = app.querySelector('#task-comment-student')
+      if (textarea) textarea.value = item.text
+      void saveComment('student')
+    })
+  })
   app.querySelectorAll('[data-record-penalty]').forEach((el) => {
     el.addEventListener('click', () => savePenalty(el.dataset.recordPenalty))
   })
@@ -2379,95 +3482,20 @@ function bindTaskActions() {
   })
   if (state.taskRecord?.timerStartedAt) startTimerTick()
   else stopTimerTick()
-  startAutoBackupWatch()
-}
-
-const AUTO_BACKUP_INTERVAL_MS = 2 * 60 * 1000
-let autoBackupTimerId = null
-let autoBackupBusy = false
-let lastAutoBackupSig = ''
-
-function backupSignature(backup) {
-  return JSON.stringify(backup?.records || [])
-}
-
-function stopAutoBackupWatch() {
-  if (autoBackupTimerId != null) {
-    clearInterval(autoBackupTimerId)
-    autoBackupTimerId = null
-  }
-}
-
-function startAutoBackupWatch() {
-  stopAutoBackupWatch()
-  if (state.step !== 'task') return
-  autoBackupTimerId = setInterval(() => {
-    void runAutoBackup()
-  }, AUTO_BACKUP_INTERVAL_MS)
-}
-
-async function runAutoBackup() {
-  if (autoBackupBusy || state.step !== 'task') return
-  const classId = state.classId || getClassId()
-  const flightId = state.flightId
-  if (!classId || !flightId) return
-
-  autoBackupBusy = true
-  try {
-    const snapshot = await buildFlightBackup(classId, flightId)
-    const sig = backupSignature(snapshot)
-    if (!sig || sig === '[]' || sig === lastAutoBackupSig) return
-
-    const result = await downloadFlightBackup(classId, flightId)
-    lastAutoBackupSig = sig
-    state.statusMessage = `Auto-backup downloaded · ${result.filename}`
-    const el = app.querySelector('.status-message')
-    if (el) {
-      el.textContent = state.statusMessage
-    } else {
-      const panel = app.querySelector('.task-section:last-of-type') || app.querySelector('.task-screen')
-      if (panel) {
-        const p = document.createElement('p')
-        p.className = 'status-message'
-        p.textContent = state.statusMessage
-        panel.appendChild(p)
-      }
-    }
-  } catch {
-    /* Keep scoring uninterrupted if a quiet backup download fails. */
-  } finally {
-    autoBackupBusy = false
-  }
+  startTimerViewportPin()
 }
 
 async function finalizeTask() {
   const task = activeTaskRecord()
   if (!task) return
-  const classId = requireClassId()
-  if (!classId) {
-    setState({ statusMessage: 'Set a class profile before finalizing.' })
-    return
-  }
-  if (!state.flightId) {
-    setState({ statusMessage: 'Select a flight before finalizing.' })
-    return
-  }
-  try {
-    const snapshot = await buildFlightBackup(classId, state.flightId)
-    const result = await downloadFlightBackup(classId, state.flightId)
-    lastAutoBackupSig = backupSignature(snapshot)
-    stopAutoBackupWatch()
-    state.activeTask = null
-    state.taskRecord = null
-    state.menuOpen = false
-    state.step = 'schedule'
-    state.statusMessage = `Backup saved: ${result.filename} (${result.taskCount} task${result.taskCount === 1 ? '' : 's'} for ${result.classId} / flight ${result.flightId}).`
-    await preloadFlightRecords()
-    saveLastSession()
-    render()
-  } catch (err) {
-    setState({ statusMessage: err.message || 'Could not create backup.' })
-  }
+  state.activeTask = null
+  state.taskRecord = null
+  state.menuOpen = false
+  state.step = 'schedule'
+  state.statusMessage = 'Task finalized. Scoring is saved. Use Settings to download a backup.'
+  await preloadFlightRecords()
+  saveLastSession()
+  render()
 }
 
 async function downloadCurrentFlightReport(phase = '1') {
@@ -2475,7 +3503,7 @@ async function downloadCurrentFlightReport(phase = '1') {
   const sq = selectedSquadron() || squadronForFlightId(state.flightId)
   const classId = requireClassId()
   if (!classId) {
-    setState({ statusMessage: 'Set a class profile before downloading a report.' })
+    setState({ statusMessage: 'Set a class profile before downloading a PDF.' })
     return
   }
   if (!flight) {
@@ -2484,21 +3512,23 @@ async function downloadCurrentFlightReport(phase = '1') {
   }
   const phaseKey = String(phase) === '2' ? '2' : '1'
   try {
-    const result = await downloadFlightReport({
+    setState({ statusMessage: 'Building phase PDF…' })
+    const result = await downloadPhasePdf({
       classId,
       flightId: flight.id,
       displayId: flight.displayId || flight.id,
-      squadronName: sq?.name || '',
-      squadronUnit: sq?.unit || '',
+      squadron: sq,
       phase1: flight.phase1 || [],
       phase2: flight.phase2 || [],
       phase: phaseKey,
     })
     setState({
-      statusMessage: `Downloaded ${result.phase} report · ${result.filename} · ${result.complete} complete / ${result.incomplete} incomplete · ${result.penaltyCount} penalties · ${result.commentCount} comments`,
+      statusMessage: `Downloaded ${result.phase} PDF · ${result.filename} · ${result.taskCount} task page${
+        result.taskCount === 1 ? '' : 's'
+      }`,
     })
   } catch (err) {
-    setState({ statusMessage: err.message || 'Could not download flight report.' })
+    setState({ statusMessage: err.message || 'Could not download phase PDF.' })
   }
 }
 
@@ -2513,24 +3543,7 @@ async function bootstrapStepData() {
 }
 
 function startNewClass() {
-  clearLastSession()
-  setState({
-    step: 'class-profile',
-    workbook: null,
-    fileName: '',
-    squadronId: null,
-    flightId: null,
-    activeTask: null,
-    menuOpen: false,
-    resourceVersion: null,
-    resourceCode: null,
-    returnStep: 'upload',
-    classId: '',
-    taskRecord: null,
-    recordCache: {},
-    statusMessage: '',
-    error: '',
-  })
+  resetToUpload()
 }
 
 function bindClassProfile() {
@@ -2571,28 +3584,46 @@ function bindLock() {
   if (!form) return
   form.addEventListener('submit', (e) => {
     e.preventDefault()
-    const value = String(input?.value || '')
-    if (value === APP_PASSWORD) {
-      unlockSession()
-      setState({ unlocked: true, authError: '' })
-      return
-    }
-    setState({ unlocked: false, authError: 'Incorrect password.' })
-    requestAnimationFrame(() => {
-      const next = app.querySelector('#app-password')
-      if (next) next.focus()
-    })
+    void (async () => {
+      const value = String(input?.value || '')
+      try {
+        if (apiEnabled()) {
+          await apiLogin(value)
+        } else if (value !== APP_PASSWORD) {
+          throw new Error('Incorrect password.')
+        }
+        unlockSession()
+        setState({ unlocked: true, authError: '' })
+        void refreshClassSessions()
+      } catch (err) {
+        clearApiToken()
+        setState({
+          unlocked: false,
+          authError: err.message || 'Incorrect password.',
+        })
+        requestAnimationFrame(() => {
+          const next = app.querySelector('#app-password')
+          if (next) next.focus()
+        })
+      }
+    })()
   })
 }
 
 function render() {
   if (!state.unlocked) {
-    stopAutoBackupWatch()
+    disconnectAppLive()
+    stopHomeSessionWatch()
+    stopTimerViewportPin()
     stopTimerTick()
     app.innerHTML = renderLock()
     bindLock()
     return
   }
+
+  connectAppLive()
+  if (state.step === 'upload') startHomeSessionWatch()
+  else stopHomeSessionWatch()
 
   let html = ''
   if (state.step === 'upload') html = renderUpload()
@@ -2603,12 +3634,15 @@ function render() {
   else if (state.step === 'task') html = renderTask()
   else if (state.step === 'resources-list') html = renderResourcesList()
   else if (state.step === 'resources-view') html = renderResourcesView()
+  else if (state.step === 'standings') html = renderStandings()
+  else if (state.step === 'settings') html = renderSettings()
 
-  if (state.step !== 'task') stopAutoBackupWatch()
-
+  stopTimerViewportPin()
   app.innerHTML = `${renderSideMenu()}${html}${renderModal()}`
 
-  if (state.step === 'upload') bindUpload(app)
+  if (state.step === 'upload' && !state.sessionsLoaded && !state.sessionsLoading) {
+    void refreshClassSessions()
+  }
   if (state.step === 'class-profile') bindClassProfile()
   bindChrome()
   bindModal()

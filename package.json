@@ -5,13 +5,18 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "dev:api": "npm --prefix server run dev",
     "build": "vite build",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "start": "npm --prefix server start",
+    "deploy:gcp": "powershell -ExecutionPolicy Bypass -File ./scripts/deploy-gcp.ps1"
   },
   "devDependencies": {
     "vite": "^8.3.0"
   },
   "dependencies": {
+    "html2canvas": "^1.4.1",
+    "jspdf": "^4.2.1",
     "xlsx": "^0.18.5"
   }
 }
