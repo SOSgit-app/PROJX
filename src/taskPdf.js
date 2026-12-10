@@ -1,3 +1,5 @@
+import html2canvas from 'html2canvas'
+import { jsPDF } from 'jspdf'
 import {
   formatDuration,
   getFlightLoadouts,
@@ -244,8 +246,6 @@ export async function downloadPhasePdf({
   const tasks = phaseKey === '2' ? phase2 : phase1
   if (!tasks.length) throw new Error('No tasks in that phase.')
 
-  const [{ jsPDF }, html2canvasMod] = await Promise.all([import('jspdf'), import('html2canvas')])
-  const html2canvas = html2canvasMod.default
   const records = await listFlightRecords(classId, flightId)
   const byTask = new Map(records.map((r) => [String(r.taskCode || '').toUpperCase(), r]))
   const students = getFlightStudents(classId, flightId)

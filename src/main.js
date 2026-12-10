@@ -3795,7 +3795,15 @@ async function downloadCurrentFlightReport(phase = '1') {
       }`,
     })
   } catch (err) {
-    setState({ statusMessage: err.message || 'Could not download phase PDF.' })
+    const msg = String(err?.message || '')
+    const staleModule = /Failed to fetch dynamically imported module|error loading dynamically imported module/i.test(
+      msg,
+    )
+    setState({
+      statusMessage: staleModule
+        ? 'Phase PDF needs a fresh page. Refresh, then tap Download again.'
+        : msg || 'Could not download phase PDF.',
+    })
   }
 }
 

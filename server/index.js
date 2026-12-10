@@ -462,9 +462,33 @@ app.put('/api/students/:classId/:flightId', async (req, res) => {
   }
 })
 
-app.use(express.static(PUBLIC_DIR, { index: false, maxAge: '1h' }))
+app.use(
+  '/assets',
+  express.static(path.join(PUBLIC_DIR, 'assets'), {
+    index: false,
+    immutable: true,
+    maxAge: '1y',
+    fallthrough: false,
+  }),
+)
+app.use(
+  express.static(PUBLIC_DIR, {
+    index: false,
+    maxAge: '1h',
+    setHeaders(res, filePath) {
+      if (path.basename(filePath) === 'index.html') {
+        res.setHeader('Cache-Control', 'no-store')
+      }
+    },
+  }),
+)
 app.get('*', (req, res, next) => {
   if (req.path.startsWith('/api')) return next()
+  if (req.path.startsWith('/assets/') || /\.[a-z0-9]+$/i.test(req.path)) {
+    res.status(404).type('text/plain').send('Not found')
+    return
+  }
+  res.setHeader('Cache-Control', 'no-store')
   res.sendFile(path.join(PUBLIC_DIR, 'index.html'), (err) => {
     if (err) next(err)
   })
