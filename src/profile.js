@@ -698,6 +698,7 @@ export async function addTaskPenalty(classId, flightId, taskCode, penaltyText, s
       recordedAt: new Date().toISOString(),
       timerMs: getTaskElapsedMs(rec),
       seconds: secs,
+      countdownStartedAt: secs ? Date.now() : null,
     })
     return rec
   })

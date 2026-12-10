@@ -392,6 +392,25 @@ function renderTaskLoadoutLine(taskCode) {
 
 /** Live penalty countdowns keyed by recorded penalty id. */
 const penaltyTimers = new Map()
+/** Penalty row to flash yellow after it is logged. */
+let flashPenaltyId = null
+
+function penaltyStoredRemaining(penalty) {
+  const secs =
+    typeof penalty?.seconds === 'number' && penalty.seconds > 0 ? penalty.seconds : null
+  if (!secs) return null
+  const started = Number(penalty.countdownStartedAt)
+  if (Number.isFinite(started) && started > 0) {
+    return Math.max(0, Math.ceil((started + secs * 1000 - Date.now()) / 1000))
+  }
+  return secs
+}
+
+function penaltyDisplaySeconds(penalty) {
+  const live = penalty?.id ? penaltyCountdownLeft(penalty.id) : null
+  if (live != null) return live
+  return penaltyStoredRemaining(penalty)
+}
 
 function stopPenaltyCountdown(penaltyId) {
   const entry = penaltyTimers.get(penaltyId)
@@ -423,11 +442,6 @@ function startPenaltyCountdown(penaltyId, seconds, opts = {}) {
     const left = Math.max(0, Math.ceil((endsAt - Date.now()) / 1000))
     const label = app.querySelector(`[data-penalty-countdown="${selectorId}"]`)
     if (label) label.textContent = left > 0 ? `${left}s` : '0s'
-    const btn = app.querySelector(`[data-start-penalty-timer="${selectorId}"]`)
-    if (btn) {
-      btn.disabled = left > 0
-      btn.textContent = left > 0 ? 'Timing…' : 'Start timer'
-    }
     if (left <= 0) {
       stopPenaltyCountdown(penaltyId)
       const row = app.querySelector(`[data-recorded-penalty="${selectorId}"]`)
@@ -1546,11 +1560,16 @@ function renderTask() {
               </h1>
               <p class="sub">Order ${task.order ?? '—'} · Auto-saves in this browser</p>
               ${renderTaskLoadoutLine(task.task)}
-              ${
-                note
-                  ? `<button type="button" class="btn btn-resource btn-resource-top" data-open-notetaker="${note.code}">Open TASK Resource</button>`
-                  : ''
-              }
+              <div class="task-hero-actions">
+                ${
+                  note
+                    ? `<button type="button" class="btn btn-resource btn-resource-top" data-open-notetaker="${note.code}">Open TASK Resource</button>`
+                    : ''
+                }
+                <button type="button" class="btn btn-primary btn-next-task" data-action="next-task">
+                  ${nextScheduledTask() ? 'Next task' : 'Return to schedule'}
+                </button>
+              </div>
             </div>
           </div>
         </section>
@@ -1615,14 +1634,19 @@ function renderTask() {
                     .map((p) => {
                       const secs =
                         typeof p.seconds === 'number' && p.seconds > 0 ? p.seconds : null
-                      const left = p.id ? penaltyCountdownLeft(p.id) : null
-                      const timing = left != null
-                      return `<li class="recorded-item recorded-penalty" data-recorded-penalty="${escapeHtml(p.id || '')}">
+                      const displaySecs = secs != null ? penaltyDisplaySeconds(p) : null
+                      const justRecorded = p.id && p.id === flashPenaltyId
+                      return `<li class="recorded-item recorded-penalty${justRecorded ? ' is-just-recorded' : ''}" data-recorded-penalty="${escapeHtml(p.id || '')}">
                         <div class="recorded-item-main">
                           <strong>Penalty</strong> · ${escapeHtml(p.text)}
                           <span class="recorded-when">${escapeHtml(formatTimerAt(p))}</span>
                         </div>
                         <div class="recorded-item-actions">
+                          ${
+                            secs != null
+                              ? `<span class="penalty-countdown" data-penalty-countdown="${escapeHtml(p.id || '')}" aria-live="polite">${displaySecs}s</span>`
+                              : ''
+                          }
                           <label class="penalty-switch">
                             <span class="sr-only">Switch penalty</span>
                             <select class="penalty-switch-select" data-switch-penalty="${escapeHtml(p.id || '')}" aria-label="Switch penalty">
@@ -1635,14 +1659,6 @@ function renderTask() {
                                 .join('')}
                             </select>
                           </label>
-                          ${
-                            secs
-                              ? `<button type="button" class="btn btn-penalty-timer" data-start-penalty-timer="${escapeHtml(p.id || '')}" data-penalty-seconds="${secs}" ${timing ? 'disabled' : ''}>
-                                  ${timing ? 'Timing…' : 'Start timer'}
-                                </button>
-                                <span class="penalty-countdown" data-penalty-countdown="${escapeHtml(p.id || '')}" aria-live="polite">${timing ? `${left}s` : `${secs}s`}</span>`
-                              : ''
-                          }
                           <button type="button" class="btn-icon-delete" data-delete-penalty="${escapeHtml(p.id || '')}" aria-label="Delete penalty" title="Delete penalty">
                             <svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">
                               <path d="M6 7h12M10 7V5h4v2m-6 3v8m4-8v8M7 7l1 12h8l1-12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
@@ -1707,10 +1723,15 @@ function renderTask() {
 
         <section class="task-section" aria-labelledby="task-finalize-heading">
           <p class="grade-label" id="task-finalize-heading">Backup</p>
-          <button type="button" class="btn btn-finalize" data-action="finalize-task" ${canFinalize ? '' : 'disabled'}>
-            Finalize
-          </button>
-          <p class="finalize-hint">Finalize returns to the schedule. Scoring is already saved. Download or restore a backup from Settings in the menu.</p>
+          <div class="task-end-actions">
+            <button type="button" class="btn btn-finalize" data-action="finalize-task" ${canFinalize ? '' : 'disabled'}>
+              Finalize
+            </button>
+            <button type="button" class="btn btn-primary btn-next-task" data-action="next-task">
+              ${nextScheduledTask() ? 'Next task' : 'Return to schedule'}
+            </button>
+          </div>
+          <p class="finalize-hint">Next task opens the following station. Finalize returns to the schedule. Scoring is already saved. Download or restore a backup from Settings in the menu.</p>
           ${state.statusMessage ? `<p class="status-message">${escapeHtml(state.statusMessage)}</p>` : ''}
         </section>
       </div>
@@ -2179,6 +2200,43 @@ function scheduleTaskOptions() {
   return rows
 }
 
+function nextScheduledTask() {
+  const options = scheduleTaskOptions()
+  const current = activeTaskRecord()
+  if (!current || !options.length) return null
+  const i = options.findIndex(
+    (t) => t.phase === current.phase && t.index === current.index,
+  )
+  if (i < 0 || i >= options.length - 1) return null
+  return options[i + 1]
+}
+
+function expandLoadoutDrafts(drafts) {
+  const expanded = []
+  for (const item of Array.isArray(drafts) ? drafts : []) {
+    const codes = [
+      ...new Set(
+        (Array.isArray(item.taskCodes) && item.taskCodes.length
+          ? item.taskCodes
+          : [item.taskCode]
+        )
+          .map((code) => String(code || '').trim().toUpperCase())
+          .filter(Boolean),
+      ),
+    ]
+    codes.forEach((code, i) => {
+      expanded.push({
+        id: i === 0 ? item.id || crypto.randomUUID() : crypto.randomUUID(),
+        taskCode: code,
+        taskCodes: [code],
+        studentIds: Array.isArray(item.studentIds) ? [...item.studentIds] : [],
+        leaderId: item.leaderId || '',
+      })
+    })
+  }
+  return expanded
+}
+
 function replaceScheduledTask(phase, index, newCode) {
   const flight = selectedFlight()
   if (!flight) throw new Error('No flight selected.')
@@ -2294,34 +2352,46 @@ function renderModal() {
             <button type="button" class="btn btn-clear" data-action="clear-student-names">Clear all</button>
           </div>
           <h3 class="loadout-heading">Task loadouts</h3>
-          <p class="modal-lead">Select the students on a task and identify the leader.</p>
+          <p class="modal-lead">Assign a student group to one or more tasks. Checking several tasks copies this group to each of them so you can set a different leader per task.</p>
           <div class="loadout-list">
             ${
               loadouts.length
                 ? loadouts
                     .map((item, loadoutIndex) => {
                       const chosen = new Set(item.studentIds || [])
+                      const selectedTasks = new Set(
+                        (Array.isArray(item.taskCodes) && item.taskCodes.length
+                          ? item.taskCodes
+                          : [item.taskCode]
+                        )
+                          .map((code) => String(code || '').trim().toUpperCase())
+                          .filter(Boolean),
+                      )
                       return `
                       <article class="loadout-card" data-loadout-card data-loadout-id="${escapeHtml(item.id || '')}">
                         <div class="loadout-card-head">
-                          <label class="modal-field">
-                            <span>Task</span>
-                            <select class="modal-select" data-loadout-task>
-                              <option value="">Select a task…</option>
-                              ${scheduled
-                                .map(
-                                  (t) =>
-                                    `<option value="${escapeHtml(t.code)}" ${
-                                      String(item.taskCode || '').toUpperCase() === t.code
-                                        ? 'selected'
-                                        : ''
-                                    }>${escapeHtml(t.label)}</option>`,
-                                )
-                                .join('')}
-                            </select>
-                          </label>
+                          <p class="loadout-card-title">Loadout ${loadoutIndex + 1}</p>
                           <button type="button" class="btn btn-clear" data-action="remove-loadout" data-loadout-index="${loadoutIndex}">Remove</button>
                         </div>
+                        <fieldset class="modal-fieldset">
+                          <legend>Tasks for this group</legend>
+                          <div class="loadout-task-grid">
+                            ${scheduled
+                              .map(
+                                (t) => `
+                              <label class="choice-option">
+                                <input type="checkbox" data-loadout-task value="${escapeHtml(t.code)}" ${
+                                  selectedTasks.has(t.code) ? 'checked' : ''
+                                } />
+                                <span>${escapeHtml(t.label)}</span>
+                              </label>`,
+                              )
+                              .join('') || '<p class="modal-lead">No scheduled tasks yet.</p>'}
+                          </div>
+                          <button type="button" class="btn btn-split-loadout" data-action="split-loadout" data-loadout-index="${loadoutIndex}">
+                            Split into separate loadouts
+                          </button>
+                        </fieldset>
                         <fieldset class="modal-fieldset">
                           <legend>Students in this group</legend>
                           <div class="loadout-student-grid">
@@ -2353,6 +2423,7 @@ function renderModal() {
                               )
                               .join('')}
                           </select>
+                          <span class="quick-comment-hint">If several tasks are checked, this leader is copied to each until you split and change them.</span>
                         </label>
                       </article>`
                     })
@@ -2510,16 +2581,20 @@ function openStudentNamesModal() {
 }
 
 function readLoadoutDrafts() {
-  return [...app.querySelectorAll('[data-loadout-card]')].map((card) => ({
-    id: card.dataset.loadoutId || crypto.randomUUID(),
-    taskCode: String(card.querySelector('[data-loadout-task]')?.value || '')
-      .trim()
-      .toUpperCase(),
-    studentIds: [...card.querySelectorAll('[data-loadout-student]:checked')].map((el) =>
-      String(el.value),
-    ),
-    leaderId: String(card.querySelector('[data-loadout-leader]')?.value || ''),
-  }))
+  return [...app.querySelectorAll('[data-loadout-card]')].map((card) => {
+    const taskCodes = [...card.querySelectorAll('[data-loadout-task]:checked')]
+      .map((el) => String(el.value || '').trim().toUpperCase())
+      .filter(Boolean)
+    return {
+      id: card.dataset.loadoutId || crypto.randomUUID(),
+      taskCode: taskCodes[0] || '',
+      taskCodes,
+      studentIds: [...card.querySelectorAll('[data-loadout-student]:checked')].map((el) =>
+        String(el.value),
+      ),
+      leaderId: String(card.querySelector('[data-loadout-leader]')?.value || ''),
+    }
+  })
 }
 
 function readStudentIdInputs() {
@@ -2689,6 +2764,7 @@ function bindModal() {
       loadouts.push({
         id: crypto.randomUUID(),
         taskCode: '',
+        taskCodes: [],
         studentIds: [],
         leaderId: '',
       })
@@ -2703,6 +2779,30 @@ function bindModal() {
       if (Number.isNaN(index) || index < 0 || index >= loadouts.length) return
       loadouts.splice(index, 1)
       setState({ modal: snapshotStudentModal({ loadouts }) })
+    })
+  })
+
+  app.querySelectorAll('[data-action="split-loadout"]').forEach((el) => {
+    el.addEventListener('click', () => {
+      const index = Number(el.dataset.loadoutIndex)
+      const loadouts = readLoadoutDrafts()
+      const item = loadouts[index]
+      const codes = item?.taskCodes || []
+      if (Number.isNaN(index) || !item) return
+      if (codes.length < 2) {
+        setState({
+          modal: {
+            ...snapshotStudentModal({ loadouts }),
+            error: 'Check two or more tasks on this group, then split to edit each leader.',
+          },
+        })
+        return
+      }
+      const expanded = expandLoadoutDrafts([item])
+      loadouts.splice(index, 1, ...expanded)
+      setState({
+        modal: snapshotStudentModal({ loadouts, error: '' }),
+      })
     })
   })
 
@@ -2746,12 +2846,13 @@ function bindModal() {
           }))
           .filter((s) => s.name)
         const keepIds = new Set(students.map((s) => s.id))
-        const loadouts = readLoadoutDrafts()
+        const loadouts = expandLoadoutDrafts(readLoadoutDrafts())
           .filter((item) => item.taskCode)
           .map((item) => {
             const studentIds = item.studentIds.filter((id) => keepIds.has(id))
             return {
-              ...item,
+              id: item.id,
+              taskCode: item.taskCode,
               studentIds,
               leaderId: studentIds.includes(item.leaderId) ? item.leaderId : '',
             }
@@ -2761,7 +2862,7 @@ function bindModal() {
           setState({
             modal: {
               ...snapshotStudentModal({ loadouts: readLoadoutDrafts() }),
-              error: 'Each loadout must be assigned to a different task.',
+              error: 'Each task can only have one loadout. Uncheck the duplicate task or split the groups first.',
             },
           })
           return
@@ -3369,11 +3470,6 @@ async function switchPenalty(penaltyId, optionIndex) {
           : String(penaltyId).replace(/"/g, '\\"')
       const label = app.querySelector(`[data-penalty-countdown="${selectorId}"]`)
       if (label) label.textContent = '0s'
-      const btn = app.querySelector(`[data-start-penalty-timer="${selectorId}"]`)
-      if (btn) {
-        btn.disabled = false
-        btn.textContent = 'Start timer'
-      }
     }
   }
 }
@@ -3397,10 +3493,25 @@ async function savePenalty(index) {
   state.recordCache[cacheKey(task.task)] = record
   state.classId = classId
   state.statusMessage = `Penalty recorded for ${task.task}`
-  render()
   const newest = record?.penalties?.[record.penalties.length - 1]
+  flashPenaltyId = newest?.id || null
+  render()
   if (newest?.id && newest.seconds) {
-    startPenaltyCountdown(newest.id, newest.seconds)
+    startPenaltyCountdown(newest.id, newest.seconds, {
+      startedAt: newest.countdownStartedAt || Date.now(),
+    })
+  }
+  if (flashPenaltyId) {
+    window.setTimeout(() => {
+      const selectorId =
+        typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+          ? CSS.escape(flashPenaltyId)
+          : String(flashPenaltyId).replace(/"/g, '\\"')
+      app.querySelector(`[data-recorded-penalty="${selectorId}"]`)?.classList.remove(
+        'is-just-recorded',
+      )
+      if (flashPenaltyId === newest?.id) flashPenaltyId = null
+    }, 2200)
   }
 }
 
@@ -3656,13 +3767,17 @@ function bindTaskActions() {
   app.querySelectorAll('[data-record-penalty]').forEach((el) => {
     el.addEventListener('click', () => savePenalty(el.dataset.recordPenalty))
   })
-  app.querySelectorAll('[data-start-penalty-timer]').forEach((el) => {
+  app.querySelectorAll('[data-action="next-task"]').forEach((el) => {
     el.addEventListener('click', () => {
-      const id = el.dataset.startPenaltyTimer
-      const seconds = Number(el.dataset.penaltySeconds)
-      if (!id || !Number.isFinite(seconds) || seconds <= 0) return
-      startPenaltyCountdown(id, seconds)
+      void openNextTask()
     })
+  })
+  const recorded = Array.isArray(state.taskRecord?.penalties) ? state.taskRecord.penalties : []
+  recorded.forEach((p) => {
+    if (!p?.id || penaltyTimers.has(p.id) || !p.countdownStartedAt) return
+    const left = penaltyStoredRemaining(p)
+    if (left == null || left <= 0) return
+    startPenaltyCountdown(p.id, left, { startedAt: p.countdownStartedAt })
   })
   app.querySelectorAll('[data-rubric-criterion]').forEach((el) => {
     el.addEventListener('click', () =>
@@ -3704,6 +3819,35 @@ function bindTaskActions() {
   if (state.taskRecord?.timerStartedAt) startTimerTick()
   else stopTimerTick()
   startTimerViewportPin()
+}
+
+async function openScheduledTask(phase, index) {
+  if (!phase || Number.isNaN(Number(index))) return
+  state.step = 'task'
+  state.activeTask = { phase, index: Number(index) }
+  state.menuOpen = false
+  state.statusMessage = ''
+  requireClassId()
+  state.classId = getClassId()
+  await refreshTaskRecord()
+  saveLastSession()
+  render()
+}
+
+async function openNextTask() {
+  const next = nextScheduledTask()
+  if (!next) {
+    state.activeTask = null
+    state.taskRecord = null
+    state.menuOpen = false
+    state.step = 'schedule'
+    state.statusMessage = 'Last task on this flight. Returned to the schedule.'
+    await preloadFlightRecords()
+    saveLastSession()
+    render()
+    return
+  }
+  await openScheduledTask(next.phase, next.index)
 }
 
 async function finalizeTask() {
@@ -3988,15 +4132,7 @@ function render() {
       const [phase, indexRaw] = String(el.dataset.openTask).split(':')
       const index = Number(indexRaw)
       if (!phase || Number.isNaN(index)) return
-      state.step = 'task'
-      state.activeTask = { phase, index }
-      state.menuOpen = false
-      state.statusMessage = ''
-      requireClassId()
-      state.classId = getClassId()
-      await refreshTaskRecord()
-      saveLastSession()
-      render()
+      await openScheduledTask(phase, index)
     })
   })
 }

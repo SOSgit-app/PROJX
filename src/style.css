@@ -1328,6 +1328,29 @@ body::before {
   line-height: 1.4;
 }
 
+.task-hero-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.55rem;
+  margin-top: 0.7rem;
+}
+
+.task-hero-actions .btn {
+  width: auto;
+  margin-top: 0;
+}
+
+.task-end-actions {
+  display: grid;
+  gap: 0.55rem;
+}
+
+.btn.btn-next-task {
+  min-height: 52px;
+  font-size: 1.05rem;
+  font-weight: 700;
+}
+
 .btn.btn-finalize {
   width: 100%;
   min-height: 52px;
@@ -1547,48 +1570,71 @@ body::before {
   gap: 0.4rem;
 }
 
-.btn-penalty-timer {
-  appearance: none;
-  border: 1px solid var(--action-blue-border);
-  border-radius: var(--radius);
-  background: var(--action-blue);
-  color: var(--action-blue-text);
-  font-family: var(--font-display);
-  font-size: 0.92rem;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
-  font-weight: 700;
-  padding: 0.5rem 0.75rem;
-  min-height: 2.6rem;
-  cursor: pointer;
-  -webkit-tap-highlight-color: transparent;
-  touch-action: manipulation;
+.recorded-penalty .recorded-item-actions {
+  justify-content: flex-start;
 }
 
-.btn-penalty-timer:disabled {
-  opacity: 0.75;
-  cursor: default;
+.recorded-penalty .penalty-countdown {
+  flex: 1 1 100%;
+  justify-content: flex-start;
 }
 
-.penalty-countdown {
+.penalty-countdown,
+.recorded-list li span.penalty-countdown,
+.recorded-penalty .penalty-countdown {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-width: 3.6rem;
-  padding: 0.15rem 0.2rem;
+  min-width: 5.5rem;
+  padding: 0.2rem 0.35rem;
+  margin-top: 0;
   font-family: var(--font-display);
-  font-size: clamp(1.65rem, 6vw, 2.15rem);
+  font-size: clamp(2.6rem, 10vw, 3.8rem);
   font-weight: 700;
-  letter-spacing: 0.06em;
+  letter-spacing: 0.04em;
   line-height: 1;
   font-variant-numeric: tabular-nums;
   color: var(--af-gold-bright);
+}
+
+.recorded-penalty.is-just-recorded {
+  animation: penalty-created-flash 2.2s ease-out;
+  border-color: #f5d000;
+  background: rgba(255, 224, 50, 0.42);
+  color: #1a1400;
+}
+
+.recorded-penalty.is-just-recorded .penalty-countdown {
+  color: #1a1400;
+}
+
+[data-theme='light'] .recorded-penalty.is-just-recorded {
+  background: #ffe44d;
+  color: #1a1400;
 }
 
 .recorded-penalty.is-timer-done {
   animation: penalty-timer-blink 0.45s ease-in-out 6;
   border-color: var(--af-danger);
   background: rgba(198, 40, 40, 0.28);
+}
+
+@keyframes penalty-created-flash {
+  0% {
+    background: #ffe44d;
+    border-color: #ffd000;
+    box-shadow: 0 0 0 3px rgba(255, 220, 40, 0.95);
+  }
+  55% {
+    background: rgba(255, 224, 50, 0.55);
+    border-color: #f5d000;
+    box-shadow: 0 0 0 2px rgba(255, 220, 40, 0.55);
+  }
+  100% {
+    background: var(--inset-bg);
+    border-color: rgba(200, 208, 220, 0.18);
+    box-shadow: none;
+  }
 }
 
 @keyframes penalty-timer-blink {
@@ -1768,7 +1814,34 @@ body::before {
   display: grid;
   grid-template-columns: 1fr auto;
   gap: 0.55rem;
-  align-items: end;
+  align-items: center;
+}
+
+.loadout-card-title {
+  margin: 0;
+  font-family: var(--font-display);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  font-size: 0.95rem;
+}
+
+.loadout-task-grid {
+  display: grid;
+  gap: 0.4rem;
+  max-height: 14rem;
+  overflow: auto;
+  padding: 0.15rem 0 0.35rem;
+}
+
+@media (min-width: 640px) {
+  .loadout-task-grid {
+    grid-template-columns: 1fr 1fr;
+  }
+}
+
+.btn-split-loadout {
+  margin-top: 0.45rem;
+  width: 100%;
 }
 
 .loadout-student-grid {
@@ -2192,7 +2265,7 @@ body::before {
   font-size: 0.7rem;
 }
 
-.recorded-list li span {
+.recorded-list li span:not(.penalty-countdown) {
   display: block;
   margin-top: 0.3rem;
   color: var(--af-muted);
@@ -3311,14 +3384,10 @@ body::before {
     gap: 0.55rem;
   }
 
-  .penalty-countdown {
-    font-size: 2rem;
-    min-width: 4rem;
-  }
-
-  .btn-penalty-timer {
-    font-size: 0.95rem;
-    min-height: 2.75rem;
+  .penalty-countdown,
+  .recorded-penalty .penalty-countdown {
+    font-size: 3.2rem;
+    min-width: 5.5rem;
   }
 
   .recorded-comment-text {
