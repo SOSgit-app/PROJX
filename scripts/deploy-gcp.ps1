@@ -77,7 +77,7 @@ $inst = gcloud sql instances describe $SqlInstance --format="value(name)" 2>$nul
 if (-not $inst) {
   gcloud sql instances create $SqlInstance `
     --database-version=POSTGRES_15 `
-    --tier=db-f1-micro `
+    --tier=db-custom-2-4096 `
     --region=$Region `
     --storage-size=10 `
     --storage-auto-increase `
@@ -137,12 +137,12 @@ gcloud run deploy $ServiceName `
   --platform=managed `
   --allow-unauthenticated `
   --port=8080 `
-  --memory=512Mi `
-  --cpu=1 `
+  --memory=2Gi `
+  --cpu=2 `
   --timeout=3600 `
-  --concurrency=80 `
-  --max-instances=1 `
-  --min-instances=0 `
+  --concurrency=100 `
+  --max-instances=10 `
+  --min-instances=2 `
   --no-cpu-throttling `
   --session-affinity `
   --add-cloudsql-instances=$ConnectionName `

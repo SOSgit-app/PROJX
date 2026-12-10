@@ -17,8 +17,10 @@ import {
   listSessions,
   putRecord,
   putSession,
+  publishEvent,
   resetAllData,
   setStudents,
+  startEventListener,
 } from './db.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
@@ -53,6 +55,70 @@ function broadcastAll(event, data) {
   }
 }
 
+const seenLiveEvents = new Set()
+
+function newLiveEventId() {
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
+}
+
+function alreadySaw(id) {
+  if (!id) return false
+  if (seenLiveEvents.has(id)) return true
+  seenLiveEvents.add(id)
+  setTimeout(() => seenLiveEvents.delete(id), 10000)
+  return false
+}
+
+function emitLocal(id, event, classId, flightId, data) {
+  if (alreadySaw(id)) return
+  if (event === 'session-updated' || event === 'data-reset' || !classId) {
+    broadcastAll(event, data)
+    return
+  }
+  broadcast(classId, flightId, event, data)
+}
+
+async function publishLive(event, { classId = '', flightId = '', data = {}, extra = {} } = {}) {
+  const id = newLiveEventId()
+  emitLocal(id, event, classId, flightId, data)
+  try {
+    await publishEvent({ id, event, classId, flightId, ...extra })
+  } catch (err) {
+    console.error('Failed to publish live event', err.message)
+  }
+}
+
+function handleRemoteLiveEvent(msg) {
+  const { id, event, classId, flightId } = msg || {}
+  if (!event) return
+  void (async () => {
+    try {
+      if (event === 'record-updated' && msg.path) {
+        const record = await getRecord(msg.path)
+        emitLocal(id, event, classId, flightId, { record })
+        return
+      }
+      if (event === 'record-deleted') {
+        emitLocal(id, event, classId, flightId, { path: msg.path, taskCode: msg.taskCode })
+        return
+      }
+      if (event === 'students-updated' && classId && flightId) {
+        const roster = await getStudents(classId, flightId)
+        emitLocal(id, event, classId, flightId, {
+          students: roster.students,
+          loadouts: roster.loadouts,
+        })
+        return
+      }
+      if (event === 'session-updated' || event === 'data-reset') {
+        emitLocal(id, event, classId, flightId, msg)
+      }
+    } catch (err) {
+      console.error('Live fanout failed', err.message)
+    }
+  })()
+}
+
 function broadcast(classId, flightId, event, data) {
   const payload = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`
   const prefix = `${String(classId || '').toUpperCase()}::`
@@ -74,6 +140,18 @@ function broadcast(classId, flightId, event, data) {
       }
     }
   }
+}
+
+function sendError(res, err) {
+  const msg = String(err?.message || err || 'Server error')
+  const busy = /rate exceeded|too many clients|remaining connection slots|timeout|53300|ECONNRESET/i.test(
+    msg,
+  )
+  if (busy) {
+    res.setHeader('Retry-After', '2')
+    return res.status(503).json({ error: 'Server is busy. Please retry.' })
+  }
+  return res.status(500).json({ error: msg })
 }
 
 function requireAuth(req, res, next) {
@@ -124,7 +202,9 @@ app.get('/api/events', (req, res) => {
   res.setHeader('Content-Type', 'text/event-stream')
   res.setHeader('Cache-Control', 'no-cache')
   res.setHeader('Connection', 'keep-alive')
+  res.setHeader('X-Accel-Buffering', 'no')
   res.flushHeaders?.()
+  res.write('retry: 8000\n')
   res.write(
     `event: connected\ndata: ${JSON.stringify(
       isAppScope ? { scope: 'app' } : { classId, flightId },
@@ -158,7 +238,7 @@ app.get('/api/standings', async (_req, res) => {
     }
     res.json({ classes })
   } catch (err) {
-    res.status(500).json({ error: String(err.message || err) })
+    sendError(res, err)
   }
 })
 
@@ -168,7 +248,7 @@ app.get('/api/standings/:classId', async (req, res) => {
     const standings = await getClassStandings(classId)
     res.json({ standings })
   } catch (err) {
-    res.status(500).json({ error: String(err.message || err) })
+    sendError(res, err)
   }
 })
 
@@ -177,7 +257,7 @@ app.get('/api/sessions', async (_req, res) => {
     const sessions = await listSessions()
     res.json({ sessions })
   } catch (err) {
-    res.status(500).json({ error: String(err.message || err) })
+    sendError(res, err)
   }
 })
 
@@ -189,7 +269,7 @@ app.get('/api/sessions/:classId/:groupKey', async (req, res) => {
     if (!session) return res.status(404).json({ error: 'No matrix loaded for that class group.' })
     res.json({ session })
   } catch (err) {
-    res.status(500).json({ error: String(err.message || err) })
+    sendError(res, err)
   }
 })
 
@@ -200,7 +280,7 @@ app.get('/api/sessions/:classId', async (req, res) => {
     if (!session) return res.status(404).json({ error: 'No matrix loaded for that class.' })
     res.json({ session })
   } catch (err) {
-    res.status(500).json({ error: String(err.message || err) })
+    sendError(res, err)
   }
 })
 
@@ -216,16 +296,24 @@ app.put('/api/sessions/:classId', async (req, res) => {
       fileName: String(req.body?.fileName || workbook.fileLabel || ''),
       workbook,
     })
-    broadcastAll('session-updated', {
+    await publishLive('session-updated', {
       classId,
-      groupKey: session.groupKey,
-      squadronIds: session.squadronIds,
-      fileName: session.fileName,
-      flightCount: session.flightCount,
+      data: {
+        classId,
+        groupKey: session.groupKey,
+        squadronIds: session.squadronIds,
+        fileName: session.fileName,
+        flightCount: session.flightCount,
+      },
+      extra: {
+        groupKey: session.groupKey,
+        fileName: session.fileName,
+        flightCount: session.flightCount,
+      },
     })
     res.json({ session })
   } catch (err) {
-    res.status(500).json({ error: String(err.message || err) })
+    sendError(res, err)
   }
 })
 
@@ -236,7 +324,7 @@ app.get('/api/records/:classId/:flightId', async (req, res) => {
     const records = await listRecords(classId, flightId)
     res.json({ records })
   } catch (err) {
-    res.status(500).json({ error: String(err.message || err) })
+    sendError(res, err)
   }
 })
 
@@ -249,7 +337,7 @@ app.get('/api/records/:classId/:flightId/:taskCode', async (req, res) => {
     const record = await getRecord(pathKey)
     res.json({ record })
   } catch (err) {
-    res.status(500).json({ error: String(err.message || err) })
+    sendError(res, err)
   }
 })
 
@@ -268,10 +356,15 @@ app.put('/api/records/:classId/:flightId/:taskCode', async (req, res) => {
       updatedAt: new Date().toISOString(),
     }
     const saved = await putRecord(record)
-    broadcast(classId, flightId, 'record-updated', { record: saved })
+    await publishLive('record-updated', {
+      classId,
+      flightId,
+      data: { record: saved },
+      extra: { path: saved.path, taskCode },
+    })
     res.json({ record: saved })
   } catch (err) {
-    res.status(500).json({ error: String(err.message || err) })
+    sendError(res, err)
   }
 })
 
@@ -282,10 +375,15 @@ app.delete('/api/records/:classId/:flightId/:taskCode', async (req, res) => {
     const taskCode = String(req.params.taskCode || '').trim().toUpperCase()
     const pathKey = `${classId}/${flightId}/${taskCode}`
     await deleteRecord(pathKey)
-    broadcast(classId, flightId, 'record-deleted', { path: pathKey, taskCode })
+    await publishLive('record-deleted', {
+      classId,
+      flightId,
+      data: { path: pathKey, taskCode },
+      extra: { path: pathKey, taskCode },
+    })
     res.json({ ok: true })
   } catch (err) {
-    res.status(500).json({ error: String(err.message || err) })
+    sendError(res, err)
   }
 })
 
@@ -296,7 +394,7 @@ app.get('/api/students/:classId/:flightId', async (req, res) => {
     const roster = await getStudents(classId, flightId)
     res.json({ students: roster.students, loadouts: roster.loadouts })
   } catch (err) {
-    res.status(500).json({ error: String(err.message || err) })
+    sendError(res, err)
   }
 })
 
@@ -305,7 +403,7 @@ app.get('/api/export', async (_req, res) => {
     const data = await exportAllData()
     res.json(data)
   } catch (err) {
-    res.status(500).json({ error: String(err.message || err) })
+    sendError(res, err)
   }
 })
 
@@ -316,10 +414,13 @@ app.post('/api/restore', async (req, res) => {
       records: req.body?.records,
       students: req.body?.students,
     })
-    broadcastAll('session-updated', { restored: true })
+    await publishLive('session-updated', {
+      data: { restored: true },
+      extra: { restored: true },
+    })
     res.json({ ok: true, ...result })
   } catch (err) {
-    res.status(500).json({ error: String(err.message || err) })
+    sendError(res, err)
   }
 })
 
@@ -330,10 +431,13 @@ app.post('/api/reset', async (req, res) => {
       return res.status(403).json({ error: 'Incorrect reset password.' })
     }
     await resetAllData()
-    broadcastAll('data-reset', { resetAt: new Date().toISOString() })
+    await publishLive('data-reset', {
+      data: { resetAt: new Date().toISOString() },
+      extra: { resetAt: new Date().toISOString() },
+    })
     res.json({ ok: true })
   } catch (err) {
-    res.status(500).json({ error: String(err.message || err) })
+    sendError(res, err)
   }
 })
 
@@ -347,13 +451,14 @@ app.put('/api/students/:classId/:flightId', async (req, res) => {
       req.body?.students || [],
       Array.isArray(req.body?.loadouts) ? req.body.loadouts : null,
     )
-    broadcast(classId, flightId, 'students-updated', {
-      students: roster.students,
-      loadouts: roster.loadouts,
+    await publishLive('students-updated', {
+      classId,
+      flightId,
+      data: { students: roster.students, loadouts: roster.loadouts },
     })
     res.json({ students: roster.students, loadouts: roster.loadouts })
   } catch (err) {
-    res.status(500).json({ error: String(err.message || err) })
+    sendError(res, err)
   }
 })
 
@@ -377,6 +482,7 @@ async function main() {
       await new Promise((r) => setTimeout(r, delays[i]))
     }
   }
+  startEventListener(handleRemoteLiveEvent)
   app.listen(PORT, () => {
     console.log(`PROJX listening on :${PORT}`)
   })

@@ -101,7 +101,7 @@ body {
   background-attachment: fixed;
   min-height: 100vh;
   min-height: 100dvh;
-  overflow-x: hidden;
+  overflow-x: clip;
 }
 
 body::before {
@@ -885,7 +885,7 @@ body::before {
 .task-screen {
   display: grid;
   gap: 0.9rem;
-  animation: rise 480ms ease both;
+  animation: task-fade 480ms ease both;
 }
 
 .task-section {
@@ -912,7 +912,7 @@ body::before {
 .task-timer-sticky {
   position: sticky;
   top: 0.55rem;
-  z-index: 30;
+  z-index: 25;
   background: var(--surface-strong);
   backdrop-filter: blur(10px);
   -webkit-backdrop-filter: blur(10px);
@@ -1065,11 +1065,15 @@ body::before {
   line-height: 1;
   cursor: pointer;
   -webkit-tap-highlight-color: transparent;
-  touch-action: manipulation;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
 }
 
 .btn-timer-nudge:hover,
-.btn-timer-nudge:active {
+.btn-timer-nudge:active,
+.btn-timer-nudge.is-holding {
   background: var(--action-blue-hover);
 }
 
@@ -1093,8 +1097,8 @@ body::before {
   margin: 0;
 }
 
-.task-timer-spacer {
-  width: 100%;
+.task-timer-slot {
+  min-width: 0;
 }
 
 .btn-timer {
@@ -1524,11 +1528,11 @@ body::before {
 .penalty-secs {
   display: inline-block;
   margin-top: 0.4rem;
-  padding: 0.12rem 0.4rem;
+  padding: 0.18rem 0.5rem;
   border-radius: 3px;
   background: rgba(0, 0, 0, 0.22);
   font-family: var(--font-display);
-  font-size: 0.72rem;
+  font-size: 0.95rem;
   letter-spacing: 0.08em;
   text-transform: uppercase;
   opacity: 0.95;
@@ -1550,12 +1554,12 @@ body::before {
   background: var(--action-blue);
   color: var(--action-blue-text);
   font-family: var(--font-display);
-  font-size: 0.72rem;
+  font-size: 0.92rem;
   letter-spacing: 0.06em;
   text-transform: uppercase;
   font-weight: 700;
-  padding: 0.35rem 0.55rem;
-  min-height: 2rem;
+  padding: 0.5rem 0.75rem;
+  min-height: 2.6rem;
   cursor: pointer;
   -webkit-tap-highlight-color: transparent;
   touch-action: manipulation;
@@ -1570,11 +1574,14 @@ body::before {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-width: 2.4rem;
+  min-width: 3.6rem;
+  padding: 0.15rem 0.2rem;
   font-family: var(--font-display);
-  font-size: 0.95rem;
+  font-size: clamp(1.65rem, 6vw, 2.15rem);
   font-weight: 700;
-  letter-spacing: 0.04em;
+  letter-spacing: 0.06em;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
   color: var(--af-gold-bright);
 }
 
@@ -2972,8 +2979,9 @@ body::before {
   width: 100%;
   aspect-ratio: 4 / 3;
   object-fit: cover;
+  object-position: top center;
   border-radius: 2px;
-  background: rgba(0, 0, 0, 0.25);
+  background: #fff;
 }
 
 .resource-card-code {
@@ -3005,10 +3013,8 @@ body::before {
   display: block;
   width: 100%;
   height: auto;
-  max-height: min(78vh, 900px);
-  object-fit: contain;
   margin: 0 auto;
-  background: #000;
+  background: #fff;
 }
 
 .resource-view-actions {
@@ -3069,6 +3075,15 @@ body::before {
   to {
     opacity: 1;
     transform: translateY(0);
+  }
+}
+
+@keyframes task-fade {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
   }
 }
 
@@ -3293,6 +3308,17 @@ body::before {
   .recorded-item-actions {
     justify-content: flex-start;
     width: 100%;
+    gap: 0.55rem;
+  }
+
+  .penalty-countdown {
+    font-size: 2rem;
+    min-width: 4rem;
+  }
+
+  .btn-penalty-timer {
+    font-size: 0.95rem;
+    min-height: 2.75rem;
   }
 
   .recorded-comment-text {
@@ -3461,8 +3487,7 @@ body::before {
 /* Short landscape phones */
 @media (max-height: 480px) and (orientation: landscape) {
   .task-timer-sticky {
-    position: relative;
-    top: auto;
+    top: 0.35rem;
   }
 
   .hero {

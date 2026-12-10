@@ -175,14 +175,27 @@ async function idbDelete(path) {
 async function storeGet(path) {
   if (apiEnabled()) {
     const [classId, flightId, taskCode] = String(path).split('/')
-    return apiGetRecord(classId, flightId, taskCode)
+    try {
+      const rec = await apiGetRecord(classId, flightId, taskCode)
+      if (rec) void idbPut(rec).catch(() => {})
+      return rec
+    } catch (err) {
+      const cached = await idbGet(path)
+      if (cached) return cached
+      throw err
+    }
   }
   return idbGet(path)
 }
 
 async function storePut(record) {
+  try {
+    await idbPut(record)
+  } catch {
+    /* local cache is best-effort while live sync is down */
+  }
   if (apiEnabled()) return apiPutRecord(record)
-  return idbPut(record)
+  return record
 }
 
 async function storeDelete(path) {
@@ -373,12 +386,7 @@ function textBytes(text) {
   return new TextEncoder().encode(text)
 }
 
-async function listRecordsForClass(classId) {
-  if (apiEnabled()) {
-    // API lists by class+flight; callers for restore/backup always pass a flight.
-    // Keep a class-wide path unused in API mode.
-    throw new Error('Class-wide listing is only available offline.')
-  }
+async function listLocalRecordsForClass(classId) {
   const db = await openDb()
   return new Promise((resolve, reject) => {
     const tx = db.transaction(DB_STORE, 'readonly')
@@ -396,13 +404,36 @@ async function listRecordsForClass(classId) {
   })
 }
 
-async function listRecordsForClassFlight(classId, flightId) {
+async function listRecordsForClass(classId) {
   if (apiEnabled()) {
-    const records = await apiListRecords(classId, flightId)
-    return records.map((r) => normalizeRecord(r, classId, flightId, r.taskCode))
+    // API lists by class+flight; callers for restore/backup always pass a flight.
+    // Keep a class-wide path unused in API mode.
+    throw new Error('Class-wide listing is only available offline.')
+  }
+  return listLocalRecordsForClass(classId)
+}
+
+async function listRecordsForClassFlight(classId, flightId) {
+  const flt = String(flightId || '').toUpperCase()
+  if (apiEnabled()) {
+    try {
+      const records = await apiListRecords(classId, flightId)
+      const normalized = records.map((r) => normalizeRecord(r, classId, flightId, r.taskCode))
+      await Promise.all(normalized.map((r) => idbPut(r).catch(() => {})))
+      return normalized
+    } catch (err) {
+      try {
+        const cached = await listLocalRecordsForClass(classId)
+        const filtered = cached.filter((r) => String(r?.flightId || '').toUpperCase() === flt)
+        if (filtered.length) return filtered
+      } catch {
+        /* ignore cache read errors */
+      }
+      throw err
+    }
   }
   const all = await listRecordsForClass(classId)
-  return all.filter((r) => String(r?.flightId || '').toUpperCase() === flightId)
+  return all.filter((r) => String(r?.flightId || '').toUpperCase() === flt)
 }
 
 export async function listAllLocalRecords() {

@@ -1,6 +1,7 @@
 import pg from 'pg'
 
-const { Pool } = pg
+const { Pool, Client } = pg
+const EVENT_CHANNEL = 'projx_events'
 
 function buildPoolConfig() {
   const connectionName = process.env.INSTANCE_CONNECTION_NAME
@@ -10,36 +11,69 @@ function buildPoolConfig() {
   const host = process.env.DB_HOST
   const port = Number(process.env.DB_PORT || 5432)
 
+  const poolOpts = {
+    max: Number(process.env.DB_POOL_MAX || 5),
+    idleTimeoutMillis: 300000,
+    connectionTimeoutMillis: 10000,
+    keepAlive: true,
+    keepAliveInitialDelayMillis: 10000,
+  }
+
   if (process.env.DATABASE_URL) {
     return {
+      ...poolOpts,
       connectionString: process.env.DATABASE_URL,
       ssl: process.env.DB_SSL === '1' ? { rejectUnauthorized: false } : undefined,
-      max: 5,
     }
   }
 
   // Cloud Run + Cloud SQL Unix socket
   if (connectionName) {
     return {
+      ...poolOpts,
       user,
       password,
       database,
       host: `/cloudsql/${connectionName}`,
-      max: 5,
     }
   }
 
   return {
+    ...poolOpts,
     user,
     password: password || 'projx',
     database,
     host: host || '127.0.0.1',
     port,
-    max: 5,
   }
 }
 
 export const pool = new Pool(buildPoolConfig())
+
+function isTransientDbError(err) {
+  const msg = String(err?.message || err || '')
+  const code = String(err?.code || '')
+  return (
+    /rate exceeded|too many clients|remaining connection slots|timeout|ECONNRESET|ECONNREFUSED|connection terminated|Client has encountered a connection error|57P01|53300/i.test(
+      msg,
+    ) || ['53300', '57P01', '08000', '08003', '08006', '40001'].includes(code)
+  )
+}
+
+const originalQuery = pool.query.bind(pool)
+pool.query = async function queryWithRetry(text, params) {
+  let lastErr
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    try {
+      return await originalQuery(text, params)
+    } catch (err) {
+      lastErr = err
+      if (!isTransientDbError(err) || attempt === 4) throw err
+      await new Promise((resolve) => setTimeout(resolve, 250 * 2 ** attempt))
+    }
+  }
+  throw lastErr
+}
 
 export async function initDb() {
   await pool.query(`
@@ -453,4 +487,71 @@ export async function resetAllData() {
 
 export async function healthCheck() {
   await pool.query('SELECT 1')
+}
+
+export async function publishEvent(payload) {
+  const body = JSON.stringify(payload || {})
+  if (body.length > 7900) {
+    throw new Error('Live event payload is too large to publish.')
+  }
+  await pool.query('SELECT pg_notify($1, $2)', [EVENT_CHANNEL, body])
+}
+
+function clientConfig() {
+  const cfg = { ...buildPoolConfig() }
+  delete cfg.max
+  delete cfg.idleTimeoutMillis
+  delete cfg.connectionTimeoutMillis
+  return cfg
+}
+
+export function startEventListener(onEvent) {
+  let stopped = false
+  let client = null
+  let retry = 1000
+  let timer = null
+
+  const schedule = () => {
+    if (stopped || timer) return
+    timer = setTimeout(() => {
+      timer = null
+      void connect()
+    }, retry)
+  }
+
+  const connect = async () => {
+    if (stopped) return
+    try {
+      await client?.end().catch(() => {})
+      client = new Client(clientConfig())
+      client.on('error', () => {})
+      client.on('end', () => {
+        if (stopped) return
+        retry = Math.min(retry * 2, 15000)
+        schedule()
+      })
+      client.on('notification', (msg) => {
+        if (msg.channel !== EVENT_CHANNEL || !msg.payload) return
+        try {
+          onEvent(JSON.parse(msg.payload))
+        } catch {
+          /* ignore malformed payloads */
+        }
+      })
+      await client.connect()
+      await client.query(`LISTEN ${EVENT_CHANNEL}`)
+      retry = 1000
+    } catch (err) {
+      console.error('Live event listener reconnecting:', err.message)
+      retry = Math.min(retry * 2, 15000)
+      schedule()
+    }
+  }
+
+  void connect()
+  return () => {
+    stopped = true
+    if (timer) clearTimeout(timer)
+    client?.end().catch(() => {})
+  }
 }

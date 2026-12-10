@@ -22,7 +22,7 @@ import { findNotetaker, normalizeTaskCode, notetakersForVersion, NOTETAKERS } fr
 import { penaltiesForTask } from './penalties.js'
 import { QUICK_STUDENT_COMMENTS } from './quickComments.js'
 import { downloadAppBackup, downloadSquadronCsv } from './exportAll.js'
-import { downloadPhasePdf } from './taskPdf.js'
+import { downloadPhasePdf, pdfSaveNeedsGesture, savePdfFile } from './taskPdf.js'
 import {
   RUBRIC_CRITERIA,
   RUBRIC_LEVELS,
@@ -48,6 +48,7 @@ import {
   getLoadoutForTask,
   getTaskElapsedMs,
   getTaskRecord,
+  listFlightRecords,
   normalizeRecord,
   normalizeResult,
   pauseTaskTimer,
@@ -158,9 +159,11 @@ function lastSessionStillLoaded(session) {
   if (!session?.classId) return false
   if (!apiEnabled()) return true
   if (!state.sessionsLoaded) return false
+  const sessions = state.sessions || []
+  if (!sessions.length) return true
   const classId = String(session.classId).toUpperCase()
   const groupKey = String(session.groupKey || '')
-  return (state.sessions || []).some((item) => {
+  return sessions.some((item) => {
     if (String(item.classId || '').toUpperCase() !== classId) return false
     if (groupKey) return String(item.groupKey || '') === groupKey
     return true
@@ -171,7 +174,7 @@ function visibleLastSession() {
   const session = readLastSession()
   if (!session) return null
   if (apiEnabled() && !lastSessionStillLoaded(session)) {
-    if (state.sessionsLoaded) clearLastSession()
+    if (state.sessionsLoaded && (state.sessions || []).length) clearLastSession()
     return null
   }
   return session
@@ -293,6 +296,7 @@ const state = {
 }
 
 const app = document.querySelector('#app')
+let pendingPhasePdf = null
 
 function asset(path) {
   const base = import.meta.env.BASE_URL || '/'
@@ -516,8 +520,13 @@ async function goBack() {
     state.activeTask = null
     state.taskRecord = null
     state.step = 'schedule'
-    await preloadFlightRecords()
     render()
+    try {
+      await preloadFlightRecords()
+      render()
+    } catch {
+      render()
+    }
     return
   }
   if (step === 'schedule') {
@@ -676,17 +685,28 @@ async function preloadFlightRecords() {
   const flight = selectedFlight()
   const classId = state.classId || getClassId()
   if (!flight || !classId) return
-  const tasks = [...(flight.phase1 || []), ...(flight.phase2 || [])]
-  const cache = { ...state.recordCache }
-  await Promise.all([
-    ...tasks.map(async (t) => {
-      const record = await getTaskRecord(classId, flight.id, t.task)
-      cache[cacheKey(t.task)] = record
-    }),
-    syncFlightStudents(classId, flight.id).catch(() => null),
-  ])
-  state.recordCache = cache
   connectFlightLive(classId, flight.id)
+  try {
+    const records = await listFlightRecords(classId, flight.id)
+    const cache = { ...state.recordCache }
+    for (const record of records) {
+      if (record?.taskCode) cache[cacheKey(record.taskCode)] = record
+    }
+    state.recordCache = cache
+  } catch (err) {
+    state.statusMessage = `Live scores paused (${err.message || 'server busy'}). Schedule is still available.`
+  }
+  await syncFlightStudents(classId, flight.id).catch(() => null)
+}
+
+let liveRenderTimer = null
+
+function scheduleLiveRender() {
+  if (liveRenderTimer != null) return
+  liveRenderTimer = window.setTimeout(() => {
+    liveRenderTimer = null
+    render()
+  }, 200)
 }
 
 function disconnectFlightLive() {
@@ -730,7 +750,7 @@ function startHomeSessionWatch() {
       return
     }
     void refreshClassSessions()
-  }, 12000)
+  }, 45000)
 }
 
 function connectFlightLive(classId, flightId) {
@@ -755,7 +775,7 @@ function connectFlightLive(classId, flightId) {
       ) {
         state.taskRecord = normalized
       }
-      render()
+      scheduleLiveRender()
     },
     onRecordDeleted: ({ taskCode }) => {
       if (!taskCode) return
@@ -768,11 +788,11 @@ function connectFlightLive(classId, flightId) {
       ) {
         state.taskRecord = null
       }
-      render()
+      scheduleLiveRender()
     },
     onStudentsUpdated: ({ students, loadouts }) => {
       applyRemoteFlightStudents(classId, flightId, students || [], loadouts)
-      render()
+      scheduleLiveRender()
     },
     onSessionUpdated: ({ classId: nextClass, groupKey }) => {
       if (String(nextClass || '').toUpperCase() !== String(classId).toUpperCase()) return
@@ -790,10 +810,9 @@ async function refreshClassSessions({ renderHome = true } = {}) {
   state.sessionsLoading = true
   try {
     const sessions = await listClassSessions()
-    state.sessions = Array.isArray(sessions) ? sessions : []
+    state.sessions = Array.isArray(sessions) ? sessions : state.sessions
     state.sessionsLoaded = true
   } catch {
-    state.sessions = []
     state.sessionsLoaded = true
   } finally {
     state.sessionsLoading = false
@@ -851,6 +870,36 @@ async function selectClassSession(classId, groupKey = '', squadronId = '') {
         : `Class ${id} · ${matrixGroupLabel(squadrons)}`,
     })
   } catch (err) {
+    const local = readLastSession()
+    const localOk =
+      local?.workbook?.flights?.length &&
+      String(local.classId || '').toUpperCase() === id &&
+      (!groupKey || String(local.groupKey || '') === String(groupKey))
+    if (localOk) {
+      const squadrons = squadronsInFlights(local.workbook.flights)
+      const nextSquadron =
+        squadrons.find((s) => s.id === squadronId)?.id ||
+        local.squadronId ||
+        (squadrons.length === 1 ? squadrons[0].id : '')
+      setClassId(id)
+      disconnectFlightLive()
+      setState({
+        classId: id,
+        groupKey: local.groupKey || groupKey || matrixGroupKey(squadrons),
+        workbook: local.workbook,
+        fileName: local.fileName || local.workbook.fileLabel || '',
+        step: nextSquadron ? 'flight' : 'squadron',
+        squadronId: nextSquadron || null,
+        flightId: null,
+        activeTask: null,
+        menuOpen: false,
+        returnStep: nextSquadron ? 'flight' : 'squadron',
+        taskRecord: null,
+        error: '',
+        statusMessage: 'Opened the saved schedule while live sync recovers.',
+      })
+      return
+    }
     setState({
       error: err.message || 'Could not open that class session.',
       menuOpen: false,
@@ -1306,12 +1355,24 @@ function phaseProgress(tasks) {
 }
 
 function renderSchedule() {
-  const sq = selectedSquadron() || squadronForFlightId(state.flightId)
+  const sq = selectedSquadron() || squadronForFlightId(state.flightId) || SQUADRONS[0]
   const flight = selectedFlight()
   const students = currentFlightStudents()
   const actions = `
     <button type="button" class="btn" data-action="reset">Change class</button>
   `
+  if (!flight) {
+    return `
+      <div class="shell">
+        ${topBar(actions)}
+        <div class="section-head">
+          <h1>Schedule unavailable</h1>
+          <p>The class matrix is not loaded on this device. Return home and open your squadron again — scores already saved will still be there.</p>
+        </div>
+        <button type="button" class="btn btn-primary" data-action="reset">Return to home</button>
+      </div>
+    `
+  }
 
   return `
     <div class="shell">
@@ -1331,7 +1392,7 @@ function renderSchedule() {
 
       <div class="schedule-toolbar">
         <button type="button" class="btn btn-primary" data-action="open-task-change">Task change</button>
-        <button type="button" class="btn btn-primary" data-action="open-student-names">Enter Student Names</button>
+        <button type="button" class="btn btn-primary" data-action="open-student-names">Enter/Edit Student Names</button>
       </div>
       <details class="students-dropdown">
         <summary class="students-dropdown-toggle">
@@ -1497,9 +1558,9 @@ function renderTask() {
         <section class="task-section task-section-center task-timer-sticky" aria-labelledby="task-timer-heading">
           <p class="grade-label" id="task-timer-heading">Task timer</p>
           <div class="timer-readout">
-            <button type="button" class="btn-timer-nudge" data-action="nudge-timer" data-delta="-1" aria-label="Decrease timer by one second">−</button>
+            <button type="button" class="btn-timer-nudge" data-action="nudge-timer" data-delta="-1" aria-label="Decrease timer. Hold to go faster.">−</button>
             <p class="timer-display" id="task-timer-display">${escapeHtml(formatDuration(elapsedMs))}</p>
-            <button type="button" class="btn-timer-nudge" data-action="nudge-timer" data-delta="1" aria-label="Increase timer by one second">+</button>
+            <button type="button" class="btn-timer-nudge" data-action="nudge-timer" data-delta="1" aria-label="Increase timer. Hold to go faster.">+</button>
           </div>
           <div class="timer-actions">
             <button type="button" class="btn btn-timer" data-action="start-timer" ${timerRunning ? 'disabled' : ''}>
@@ -2405,10 +2466,27 @@ function renderModal() {
       </div>`
   }
 
+  if (modal.type === 'save-pdf') {
+    return `
+      <div class="modal-backdrop" data-action="close-modal" role="presentation">
+        <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="modal-save-pdf-title" data-stop-modal>
+          <h2 id="modal-save-pdf-title">${escapeHtml(modal.phase || 'Phase')} PDF is ready</h2>
+          <p class="modal-lead">Tap Save to this device, then choose <strong>Save to Files</strong> so the PDF stays on the iPad instead of opening in the browser.</p>
+          <p class="modal-lead">${escapeHtml(modal.filename || 'ProjectX.pdf')}</p>
+          <div class="modal-actions">
+            <button type="button" class="btn" data-action="close-modal">Cancel</button>
+            <button type="button" class="btn btn-primary" data-action="save-phase-pdf">Save to this device</button>
+          </div>
+          ${modal.error ? `<p class="modal-error">${escapeHtml(modal.error)}</p>` : ''}
+        </div>
+      </div>`
+  }
+
   return ''
 }
 
 function closeModal() {
+  pendingPhasePdf = null
   setState({ modal: null })
 }
 
@@ -2494,6 +2572,11 @@ function bindModal() {
   })
   app.querySelectorAll('[data-stop-modal]').forEach((el) => {
     el.addEventListener('click', (e) => e.stopPropagation())
+  })
+  app.querySelectorAll('[data-action="save-phase-pdf"]').forEach((el) => {
+    el.addEventListener('click', () => {
+      void savePendingPhasePdf()
+    })
   })
 
   app.querySelectorAll('[data-action="task-change-next"]').forEach((el) => {
@@ -3040,13 +3123,15 @@ function startTimerViewportPin() {
   stopTimerViewportPin()
   const el = app.querySelector('.task-timer-sticky')
   if (!el) return
-  const shell = el.closest('.shell') || el.parentElement
-  let spacer = app.querySelector('.task-timer-spacer')
-  if (!spacer) {
-    spacer = document.createElement('div')
-    spacer.className = 'task-timer-spacer'
-    el.insertAdjacentElement('afterend', spacer)
+  const shell = el.closest('.shell') || app.querySelector('.shell') || app
+  let slot = el.closest('.task-timer-slot')
+  if (!slot) {
+    slot = document.createElement('div')
+    slot.className = 'task-timer-slot'
+    el.replaceWith(slot)
+    slot.appendChild(el)
   }
+
   const clearPin = () => {
     el.classList.remove('is-pinned', 'is-keyboard')
     el.style.position = ''
@@ -3058,8 +3143,9 @@ function startTimerViewportPin() {
     el.style.overflowY = ''
     el.style.transform = ''
     el.style.zIndex = ''
-    spacer.style.height = '0px'
+    slot.style.minHeight = ''
   }
+
   const apply = () => {
     if (!el.isConnected) return
     const vv = window.visualViewport
@@ -3071,9 +3157,9 @@ function startTimerViewportPin() {
     const fieldFocused =
       active instanceof HTMLElement && active.matches('input, textarea, select')
     const keyboardOpen = fieldFocused || layoutHeight - vvHeight > 80
-    const homeTop = spacer.getBoundingClientRect().top
-    const needsPin = keyboardOpen || homeTop < offsetTop + 8
-    if (!needsPin) {
+    const stickY = offsetTop + 6
+    const slotTop = slot.getBoundingClientRect().top
+    if (slotTop > stickY) {
       clearPin()
       return
     }
@@ -3081,15 +3167,15 @@ function startTimerViewportPin() {
     el.classList.add('is-pinned')
     el.classList.toggle('is-keyboard', keyboardOpen)
     el.style.position = 'fixed'
-    el.style.zIndex = '80'
+    el.style.zIndex = '25'
     el.style.top = '0px'
     el.style.left = `${shellRect.left}px`
     el.style.width = `${Math.max(0, shellRect.width)}px`
     el.style.right = 'auto'
-    el.style.maxHeight = `${Math.max(96, vvHeight - 12)}px`
-    el.style.overflowY = 'auto'
-    el.style.transform = `translate3d(${offsetLeft}px, ${offsetTop + 6}px, 0)`
-    spacer.style.height = `${el.offsetHeight + 12}px`
+    el.style.maxHeight = keyboardOpen ? `${Math.max(96, vvHeight - 12)}px` : ''
+    el.style.overflowY = keyboardOpen ? 'auto' : ''
+    el.style.transform = `translate3d(${offsetLeft}px, ${stickY}px, 0)`
+    slot.style.minHeight = `${el.offsetHeight}px`
   }
   apply()
   requestAnimationFrame(apply)
@@ -3106,34 +3192,143 @@ function startTimerViewportPin() {
   vv?.addEventListener('resize', apply)
   vv?.addEventListener('scroll', apply)
   window.addEventListener('resize', apply)
-  window.addEventListener('scroll', apply, { passive: true })
+  window.addEventListener('scroll', apply, { passive: true, capture: true })
+  document.addEventListener('scroll', apply, { passive: true, capture: true })
   window.addEventListener('focusin', onFocus)
+  window.addEventListener('focusout', onFocus)
   timerPinCleanup = () => {
     vv?.removeEventListener('resize', apply)
     vv?.removeEventListener('scroll', apply)
     window.removeEventListener('resize', apply)
-    window.removeEventListener('scroll', apply)
+    window.removeEventListener('scroll', apply, { capture: true })
+    document.removeEventListener('scroll', apply, { capture: true })
     window.removeEventListener('focusin', onFocus)
+    window.removeEventListener('focusout', onFocus)
     if (el.isConnected) clearPin()
   }
 }
 
-async function nudgeActiveTimer(deltaSeconds) {
-  const task = activeTaskRecord()
-  if (!task) return
-  const classId = requireClassId()
-  if (!classId) {
-    setState({ statusMessage: 'Set a class profile before adjusting the timer.' })
-    return
-  }
-  const record = await adjustTaskTimer(classId, state.flightId, task.task, deltaSeconds)
-  state.taskRecord = record
-  state.recordCache[cacheKey(task.task)] = record
-  state.classId = classId
-  const display = app.querySelector('#task-timer-display')
-  if (display) display.textContent = formatDuration(getTaskElapsedMs(record))
-  if (record.timerStartedAt) startTimerTick()
+const TIMER_NUDGE_HOLD_DELAY_MS = 380
+const TIMER_NUDGE_STAGE_MS = 480
+const TIMER_NUDGE_INTERVALS_MS = [120, 90, 70, 55, 45, 38, 32]
+const TIMER_NUDGE_MAX_STEP = 15
+
+let timerNudgeHold = null
+let timerNudgePersist = Promise.resolve()
+let timerNudgePointerHandled = false
+
+function timerNudgeStage(holdMs) {
+  return Math.min(
+    TIMER_NUDGE_INTERVALS_MS.length - 1,
+    Math.max(0, Math.floor(Math.max(0, holdMs - TIMER_NUDGE_HOLD_DELAY_MS) / TIMER_NUDGE_STAGE_MS)),
+  )
 }
+
+function applyTimerDeltaLocal(deltaSeconds) {
+  const rec = state.taskRecord
+  if (!rec) return 0
+  const delta = Math.round(Number(deltaSeconds) || 0)
+  if (!delta) return 0
+  const before = getTaskElapsedMs(rec)
+  const nextMs = Math.max(0, before + delta * 1000)
+  const applied = Math.round((nextMs - before) / 1000)
+  if (!applied) return 0
+  if (rec.timerStartedAt) {
+    rec.timerAccumulatedMs = nextMs
+    rec.timerStartedAt = new Date().toISOString()
+    rec.durationMs = null
+  } else if (typeof rec.durationMs === 'number' && Number.isFinite(rec.durationMs)) {
+    rec.durationMs = nextMs
+    rec.timerAccumulatedMs = 0
+  } else {
+    rec.timerAccumulatedMs = nextMs
+    rec.durationMs = null
+  }
+  const display = app.querySelector('#task-timer-display')
+  if (display) display.textContent = formatDuration(getTaskElapsedMs(rec))
+  if (rec.timerStartedAt) startTimerTick()
+  return applied
+}
+
+function persistTimerNudge(deltaSeconds) {
+  const delta = Math.round(Number(deltaSeconds) || 0)
+  if (!delta) return timerNudgePersist
+  const task = activeTaskRecord()
+  const classId = requireClassId()
+  if (!task || !classId) {
+    if (!classId) setState({ statusMessage: 'Set a class profile before adjusting the timer.' })
+    return timerNudgePersist
+  }
+  const taskCode = task.task
+  const flightId = state.flightId
+  timerNudgePersist = timerNudgePersist
+    .then(async () => {
+      const record = await adjustTaskTimer(classId, flightId, taskCode, delta)
+      if (state.flightId !== flightId || activeTaskRecord()?.task !== taskCode) return
+      if (timerNudgeHold) return
+      state.taskRecord = record
+      state.recordCache[cacheKey(task.task)] = record
+      state.classId = classId
+      const display = app.querySelector('#task-timer-display')
+      if (display) display.textContent = formatDuration(getTaskElapsedMs(record))
+      if (record.timerStartedAt) startTimerTick()
+    })
+    .catch((err) => {
+      setState({ statusMessage: err.message || 'Could not adjust the timer.' })
+    })
+  return timerNudgePersist
+}
+
+function stopTimerNudgeHold() {
+  const hold = timerNudgeHold
+  if (!hold) return
+  timerNudgeHold = null
+  if (hold.delayId != null) window.clearTimeout(hold.delayId)
+  if (hold.repeatId != null) window.clearTimeout(hold.repeatId)
+  hold.button?.classList.remove('is-holding')
+  persistTimerNudge(hold.netDelta)
+}
+
+function startTimerNudgeHold(button, sign, pointerId) {
+  if (timerNudgeHold?.button === button) return
+  stopTimerNudgeHold()
+  const first = applyTimerDeltaLocal(sign)
+  const hold = {
+    button,
+    pointerId,
+    sign,
+    netDelta: first,
+    startedAt: Date.now(),
+    delayId: null,
+    repeatId: null,
+  }
+  timerNudgeHold = hold
+  button.classList.add('is-holding')
+
+  const repeat = () => {
+    if (timerNudgeHold !== hold) return
+    const stage = timerNudgeStage(Date.now() - hold.startedAt)
+    const step = Math.min(TIMER_NUDGE_MAX_STEP, 2 ** stage)
+    hold.netDelta += applyTimerDeltaLocal(hold.sign * step)
+    hold.repeatId = window.setTimeout(repeat, TIMER_NUDGE_INTERVALS_MS[stage])
+  }
+
+  hold.delayId = window.setTimeout(() => {
+    hold.delayId = null
+    if (timerNudgeHold !== hold) return
+    repeat()
+  }, TIMER_NUDGE_HOLD_DELAY_MS)
+}
+
+async function nudgeActiveTimer(deltaSeconds) {
+  const applied = applyTimerDeltaLocal(deltaSeconds)
+  await persistTimerNudge(applied)
+}
+
+window.addEventListener('blur', () => stopTimerNudgeHold())
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) stopTimerNudgeHold()
+})
 
 async function switchPenalty(penaltyId, optionIndex) {
   const task = activeTaskRecord()
@@ -3414,8 +3609,34 @@ function bindTaskActions() {
     el.addEventListener('click', () => restartActiveTimer())
   })
   app.querySelectorAll('[data-action="nudge-timer"]').forEach((el) => {
-    el.addEventListener('click', () => {
-      void nudgeActiveTimer(Number(el.dataset.delta))
+    const sign = Number(el.dataset.delta) < 0 ? -1 : 1
+    el.addEventListener(
+      'pointerdown',
+      (event) => {
+        if (!event.isPrimary) return
+        if (event.pointerType === 'mouse' && event.button !== 0) return
+        event.preventDefault()
+        timerNudgePointerHandled = true
+        try {
+          el.setPointerCapture(event.pointerId)
+        } catch {
+          /* capture is optional */
+        }
+        startTimerNudgeHold(el, sign, event.pointerId)
+      },
+      { passive: false },
+    )
+    el.addEventListener('pointerup', () => stopTimerNudgeHold())
+    el.addEventListener('pointercancel', () => stopTimerNudgeHold())
+    el.addEventListener('lostpointercapture', () => stopTimerNudgeHold())
+    el.addEventListener('contextmenu', (event) => event.preventDefault())
+    el.addEventListener('click', (event) => {
+      if (timerNudgePointerHandled) {
+        timerNudgePointerHandled = false
+        event.preventDefault()
+        return
+      }
+      void nudgeActiveTimer(sign)
     })
   })
   app.querySelectorAll('[data-switch-penalty]').forEach((el) => {
@@ -3498,6 +3719,32 @@ async function finalizeTask() {
   render()
 }
 
+async function savePendingPhasePdf() {
+  const pending = pendingPhasePdf
+  if (!pending?.blob) {
+    setState({
+      modal: state.modal?.type === 'save-pdf' ? { ...state.modal, error: 'PDF is no longer available. Build it again.' } : state.modal,
+    })
+    return
+  }
+  try {
+    const how = await savePdfFile(pending.blob, pending.filename)
+    if (how === 'cancelled') return
+    pendingPhasePdf = null
+    setState({
+      modal: null,
+      statusMessage: `Saved ${pending.filename} to this device.`,
+    })
+  } catch (err) {
+    setState({
+      modal: {
+        ...(state.modal || { type: 'save-pdf', filename: pending.filename }),
+        error: err.message || 'Could not save the PDF. Try again and choose Save to Files.',
+      },
+    })
+  }
+}
+
 async function downloadCurrentFlightReport(phase = '1') {
   const flight = selectedFlight()
   const sq = selectedSquadron() || squadronForFlightId(state.flightId)
@@ -3522,8 +3769,28 @@ async function downloadCurrentFlightReport(phase = '1') {
       phase2: flight.phase2 || [],
       phase: phaseKey,
     })
+    pendingPhasePdf = { blob: result.blob, filename: result.filename }
+    if (pdfSaveNeedsGesture()) {
+      setState({
+        modal: {
+          type: 'save-pdf',
+          phase: result.phase,
+          filename: result.filename,
+          error: '',
+        },
+        statusMessage: `${result.phase} PDF is ready. Save it to this device.`,
+      })
+      return
+    }
+    const how = await savePdfFile(result.blob, result.filename)
+    if (how === 'cancelled') {
+      pendingPhasePdf = null
+      setState({ statusMessage: 'PDF save cancelled.' })
+      return
+    }
+    pendingPhasePdf = null
     setState({
-      statusMessage: `Downloaded ${result.phase} PDF · ${result.filename} · ${result.taskCount} task page${
+      statusMessage: `Saved ${result.phase} PDF to this device · ${result.filename} · ${result.taskCount} task page${
         result.taskCount === 1 ? '' : 's'
       }`,
     })
@@ -3611,6 +3878,7 @@ function bindLock() {
 }
 
 function render() {
+  stopTimerNudgeHold()
   if (!state.unlocked) {
     disconnectAppLive()
     stopHomeSessionWatch()
@@ -3694,9 +3962,17 @@ function render() {
       state.step = 'schedule'
       requireClassId()
       state.classId = getClassId()
-      await preloadFlightRecords()
       saveLastSession()
       render()
+      try {
+        await preloadFlightRecords()
+        saveLastSession()
+        render()
+      } catch (err) {
+        setState({
+          statusMessage: err.message || 'Could not refresh live scores. Schedule is still available.',
+        })
+      }
     })
   })
   app.querySelectorAll('[data-open-task]').forEach((el) => {

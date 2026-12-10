@@ -300,12 +300,72 @@ export async function downloadPhasePdf({
 
   const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)
   const filename = `PROJX-${classId}-Flight${displayId || flightId}-${phaseLabel.replace(/\s+/g, '')}-${stamp}.pdf`
-  pdf.save(filename)
   return {
     filename,
+    blob: pdf.output('blob'),
     phase: phaseLabel,
     taskCount: tasks.length,
     classId,
     flightId,
   }
+}
+
+function isAppleTouchDevice() {
+  const ua = navigator.userAgent || ''
+  if (/iPad|iPhone|iPod/i.test(ua)) return true
+  return navigator.platform === 'MacIntel' && Number(navigator.maxTouchPoints || 0) > 1
+}
+
+/** iOS ignores <a download> and opens a PDF tab; share needs a fresh tap after generation. */
+export function pdfSaveNeedsGesture() {
+  return isAppleTouchDevice()
+}
+
+export async function savePdfFile(blob, filename) {
+  const name = String(filename || 'ProjectX.pdf')
+  const file = new File([blob], name, { type: 'application/pdf' })
+  const shareData = { files: [file], title: name }
+
+  if (isAppleTouchDevice() && typeof navigator.share === 'function') {
+    const canShareFiles =
+      typeof navigator.canShare !== 'function' || navigator.canShare({ files: [file] })
+    if (canShareFiles) {
+      try {
+        await navigator.share(shareData)
+        return 'shared'
+      } catch (err) {
+        if (err?.name === 'AbortError') return 'cancelled'
+        throw err
+      }
+    }
+  }
+
+  if (typeof window.showSaveFilePicker === 'function') {
+    try {
+      const handle = await window.showSaveFilePicker({
+        suggestedName: name,
+        types: [{ description: 'PDF', accept: { 'application/pdf': ['.pdf'] } }],
+      })
+      const writable = await handle.createWritable()
+      await writable.write(blob)
+      await writable.close()
+      return 'saved'
+    } catch (err) {
+      if (err?.name === 'AbortError') return 'cancelled'
+    }
+  }
+
+  const downloadBlob = new Blob([blob], { type: 'application/octet-stream' })
+  const url = URL.createObjectURL(downloadBlob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = name
+  a.rel = 'noopener'
+  a.target = '_self'
+  a.style.display = 'none'
+  document.body.appendChild(a)
+  a.click()
+  a.remove()
+  window.setTimeout(() => URL.revokeObjectURL(url), 60_000)
+  return 'downloaded'
 }

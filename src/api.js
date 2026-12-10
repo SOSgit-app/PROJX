@@ -34,7 +34,27 @@ function apiBase() {
   return String(import.meta.env.VITE_API_BASE || '').replace(/\/$/, '')
 }
 
-async function request(path, options = {}) {
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+function friendlyApiError(status, raw) {
+  const text = String(raw || '').replace(/\s+/g, ' ').trim()
+  if (status === 429 || /rate exceeded/i.test(text)) {
+    return 'Server is busy. Retrying…'
+  }
+  if (status === 502 || status === 503 || status === 504) {
+    return 'Live sync is temporarily unavailable. Retrying…'
+  }
+  if (text && text.length < 180 && !text.startsWith('<')) return text
+  return `Request failed (${status})`
+}
+
+function isRetryableStatus(status) {
+  return status === 429 || status === 502 || status === 503 || status === 504
+}
+
+async function request(path, options = {}, attempt = 0) {
   const headers = new Headers(options.headers || {})
   if (!headers.has('Content-Type') && options.body) {
     headers.set('Content-Type', 'application/json')
@@ -42,10 +62,19 @@ async function request(path, options = {}) {
   const token = getApiToken()
   if (token) headers.set('Authorization', `Bearer ${token}`)
 
-  const res = await fetch(`${apiBase()}${path}`, {
-    ...options,
-    headers,
-  })
+  let res
+  try {
+    res = await fetch(`${apiBase()}${path}`, {
+      ...options,
+      headers,
+    })
+  } catch (err) {
+    if (attempt < 4) {
+      await sleep(400 * 2 ** attempt)
+      return request(path, options, attempt + 1)
+    }
+    throw new Error(err.message || 'Network error')
+  }
 
   let data = null
   const text = await res.text()
@@ -58,7 +87,16 @@ async function request(path, options = {}) {
   }
 
   if (!res.ok) {
-    throw new Error(data?.error || `Request failed (${res.status})`)
+    const method = String(options.method || 'GET').toUpperCase()
+    const retrySafe =
+      method === 'GET' || method === 'PUT' || method === 'DELETE' || path.includes('/auth/login')
+    if (isRetryableStatus(res.status) && retrySafe && attempt < 4) {
+      const retryAfter = Number(res.headers.get('Retry-After'))
+      const wait = Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1000 : 400 * 2 ** attempt
+      await sleep(Math.min(wait, 8000))
+      return request(path, options, attempt + 1)
+    }
+    throw new Error(friendlyApiError(res.status, data?.error || text))
   }
   return data
 }
@@ -188,7 +226,10 @@ export async function apiSetStudents(classId, flightId, students, loadouts = nul
 function openEventSource(query, handlers = {}) {
   const token = encodeURIComponent(getApiToken() || '')
   const url = `${apiBase()}/api/events?${query}&token=${token}`
-  const es = new EventSource(url)
+  let es = null
+  let closed = false
+  let delay = 1000
+  let reconnectId = null
 
   const parse = (ev, fn) => {
     try {
@@ -204,22 +245,36 @@ function openEventSource(query, handlers = {}) {
   const onSession = (ev) => parse(ev, handlers.onSessionUpdated)
   const onReset = (ev) => parse(ev, handlers.onDataReset)
 
-  es.addEventListener('record-updated', onRecord)
-  es.addEventListener('record-deleted', onDeleted)
-  es.addEventListener('students-updated', onStudents)
-  es.addEventListener('session-updated', onSession)
-  es.addEventListener('data-reset', onReset)
-  es.onerror = () => {
-    handlers.onError?.()
+  const attach = (source) => {
+    source.addEventListener('record-updated', onRecord)
+    source.addEventListener('record-deleted', onDeleted)
+    source.addEventListener('students-updated', onStudents)
+    source.addEventListener('session-updated', onSession)
+    source.addEventListener('data-reset', onReset)
+    source.addEventListener('connected', () => {
+      delay = 1000
+    })
+    source.onerror = () => {
+      source.close()
+      handlers.onError?.()
+      if (closed) return
+      delay = Math.min(delay * 2, 15000)
+      reconnectId = window.setTimeout(connect, delay)
+    }
   }
 
+  const connect = () => {
+    if (closed) return
+    es = new EventSource(url)
+    attach(es)
+  }
+
+  connect()
+
   return () => {
-    es.removeEventListener('record-updated', onRecord)
-    es.removeEventListener('record-deleted', onDeleted)
-    es.removeEventListener('students-updated', onStudents)
-    es.removeEventListener('session-updated', onSession)
-    es.removeEventListener('data-reset', onReset)
-    es.close()
+    closed = true
+    if (reconnectId != null) window.clearTimeout(reconnectId)
+    es?.close()
   }
 }
 
