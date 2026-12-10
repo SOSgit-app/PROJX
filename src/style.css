@@ -1328,21 +1328,24 @@ body::before {
   line-height: 1.4;
 }
 
-.task-hero-actions {
-  display: flex;
-  flex-wrap: wrap;
+.task-nav-actions {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
   gap: 0.55rem;
   margin-top: 0.7rem;
+  width: 100%;
 }
 
-.task-hero-actions .btn {
-  width: auto;
+.task-nav-actions .btn {
+  width: 100%;
+  min-height: 52px;
   margin-top: 0;
+  font-size: 1.02rem;
+  font-weight: 700;
 }
 
-.task-end-actions {
-  display: grid;
-  gap: 0.55rem;
+.btn.btn-return-schedule {
+  justify-content: center;
 }
 
 .btn.btn-next-task {
@@ -1351,35 +1354,9 @@ body::before {
   font-weight: 700;
 }
 
-.btn.btn-finalize {
-  width: 100%;
-  min-height: 52px;
-  font-size: 1.05rem;
-  font-weight: 700;
-  border-color: var(--action-blue-border);
-  background: var(--action-blue);
-  color: var(--action-blue-text);
-  opacity: 1;
-  filter: none;
-  box-shadow: none;
-}
-
-.btn.btn-finalize:hover:not(:disabled),
-.btn.btn-finalize:active:not(:disabled) {
-  border-color: #9fd0ff;
-  background: var(--action-blue-hover);
-  color: var(--action-blue-text);
-  box-shadow: none;
-}
-
-.btn.btn-finalize:disabled {
-  opacity: 0.72;
+.btn.btn-next-task:disabled {
+  opacity: 0.55;
   cursor: not-allowed;
-  filter: none;
-  border-color: var(--action-blue-border);
-  background: var(--action-blue);
-  color: var(--action-blue-text);
-  box-shadow: none;
 }
 
 .finalize-hint {

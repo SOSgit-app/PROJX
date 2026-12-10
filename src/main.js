@@ -1527,16 +1527,6 @@ function renderTask() {
   const elapsedMs = getTaskElapsedMs(record)
   const canRestart =
     timerRunning || timerPaused || (typeof record?.durationMs === 'number' && record.durationMs > 0)
-  const canFinalize =
-    Boolean(result) ||
-    recordedPenalties.length > 0 ||
-    studentComments.length > 0 ||
-    operationalComments.length > 0 ||
-    recordedInjuries.length > 0 ||
-    rubricHasMarks(rubric) ||
-    timerRunning ||
-    timerPaused ||
-    record?.durationMs != null
   const actions = `
     <button type="button" class="btn" data-action="reset">Change class</button>
   `
@@ -1560,16 +1550,12 @@ function renderTask() {
               </h1>
               <p class="sub">Order ${task.order ?? '—'} · Auto-saves in this browser</p>
               ${renderTaskLoadoutLine(task.task)}
-              <div class="task-hero-actions">
-                ${
-                  note
-                    ? `<button type="button" class="btn btn-resource btn-resource-top" data-open-notetaker="${note.code}">Open TASK Resource</button>`
-                    : ''
-                }
-                <button type="button" class="btn btn-primary btn-next-task" data-action="next-task">
-                  ${nextScheduledTask() ? 'Next task' : 'Return to schedule'}
-                </button>
-              </div>
+              ${
+                note
+                  ? `<button type="button" class="btn btn-resource btn-resource-top" data-open-notetaker="${note.code}">Open TASK Resource</button>`
+                  : ''
+              }
+              ${renderTaskNavButtons()}
             </div>
           </div>
         </section>
@@ -1721,17 +1707,8 @@ function renderTask() {
           }
         </section>
 
-        <section class="task-section" aria-labelledby="task-finalize-heading">
-          <p class="grade-label" id="task-finalize-heading">Backup</p>
-          <div class="task-end-actions">
-            <button type="button" class="btn btn-finalize" data-action="finalize-task" ${canFinalize ? '' : 'disabled'}>
-              Finalize
-            </button>
-            <button type="button" class="btn btn-primary btn-next-task" data-action="next-task">
-              ${nextScheduledTask() ? 'Next task' : 'Return to schedule'}
-            </button>
-          </div>
-          <p class="finalize-hint">Next task opens the following station. Finalize returns to the schedule. Scoring is already saved. Download or restore a backup from Settings in the menu.</p>
+        <section class="task-section">
+          ${renderTaskNavButtons()}
           ${state.statusMessage ? `<p class="status-message">${escapeHtml(state.statusMessage)}</p>` : ''}
         </section>
       </div>
@@ -2209,6 +2186,22 @@ function nextScheduledTask() {
   )
   if (i < 0 || i >= options.length - 1) return null
   return options[i + 1]
+}
+
+function renderTaskNavButtons() {
+  const next = nextScheduledTask()
+  return `
+    <div class="task-nav-actions">
+      <button type="button" class="btn btn-return-schedule" data-action="return-to-schedule">
+        Return to schedule
+      </button>
+      <button type="button" class="btn btn-primary btn-next-task" data-action="next-task" ${
+        next ? '' : 'disabled'
+      } title="${next ? `Open ${next.code}` : 'This is the last planned task'}">
+        Next task
+      </button>
+    </div>
+  `
 }
 
 function expandLoadoutDrafts(drafts) {
@@ -3772,6 +3765,11 @@ function bindTaskActions() {
       void openNextTask()
     })
   })
+  app.querySelectorAll('[data-action="return-to-schedule"]').forEach((el) => {
+    el.addEventListener('click', () => {
+      void returnToSchedule()
+    })
+  })
   const recorded = Array.isArray(state.taskRecord?.penalties) ? state.taskRecord.penalties : []
   recorded.forEach((p) => {
     if (!p?.id || penaltyTimers.has(p.id) || !p.countdownStartedAt) return
@@ -3813,9 +3811,6 @@ function bindTaskActions() {
   app.querySelectorAll('[data-delete-injury]').forEach((el) => {
     el.addEventListener('click', () => deleteInjury(el.dataset.deleteInjury))
   })
-  app.querySelectorAll('[data-action="finalize-task"]').forEach((el) => {
-    el.addEventListener('click', () => finalizeTask())
-  })
   if (state.taskRecord?.timerStartedAt) startTimerTick()
   else stopTimerTick()
   startTimerViewportPin()
@@ -3836,28 +3831,16 @@ async function openScheduledTask(phase, index) {
 
 async function openNextTask() {
   const next = nextScheduledTask()
-  if (!next) {
-    state.activeTask = null
-    state.taskRecord = null
-    state.menuOpen = false
-    state.step = 'schedule'
-    state.statusMessage = 'Last task on this flight. Returned to the schedule.'
-    await preloadFlightRecords()
-    saveLastSession()
-    render()
-    return
-  }
+  if (!next) return
   await openScheduledTask(next.phase, next.index)
 }
 
-async function finalizeTask() {
-  const task = activeTaskRecord()
-  if (!task) return
+async function returnToSchedule() {
   state.activeTask = null
   state.taskRecord = null
   state.menuOpen = false
   state.step = 'schedule'
-  state.statusMessage = 'Task finalized. Scoring is saved. Use Settings to download a backup.'
+  state.statusMessage = ''
   await preloadFlightRecords()
   saveLastSession()
   render()
