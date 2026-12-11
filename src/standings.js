@@ -38,20 +38,41 @@ export function formatPct(value) {
   return Number.isInteger(rounded) ? `${rounded}%` : `${rounded.toFixed(1)}%`
 }
 
+function decorateStandingsPayload(item, fallbackClassId = '') {
+  const all = (item?.views?.all || item?.squadrons || []).map(decorateSquadronStanding)
+  return {
+    classId: item?.classId || fallbackClassId,
+    squadrons: all,
+    views: {
+      all,
+      phase1: (item?.views?.phase1 || []).map(decorateSquadronStanding),
+      phase2: (item?.views?.phase2 || []).map(decorateSquadronStanding),
+    },
+  }
+}
+
+export function standingsPhaseLabel(phase) {
+  if (phase === 'phase1') return 'Phase I'
+  if (phase === 'phase2') return 'Phase II'
+  return 'All'
+}
+
+export function squadronsForStandingsPhase(standings, phase = 'all') {
+  if (phase === 'phase1') return standings?.views?.phase1 || []
+  if (phase === 'phase2') return standings?.views?.phase2 || []
+  return standings?.views?.all || standings?.squadrons || []
+}
+
 export async function loadStandings(classId = '') {
   if (apiEnabled()) {
     if (classId) {
       const standings = await apiGetStandings(classId)
-      return {
-        classId: standings.classId || classId,
-        squadrons: (standings.squadrons || []).map(decorateSquadronStanding),
-      }
+      return decorateStandingsPayload(standings, classId)
     }
     const classes = await apiGetStandings()
-    return classes.map((item) => ({
-      classId: item.classId,
-      squadrons: (item.squadrons || []).map(decorateSquadronStanding),
-    }))
+    return classes.map((item) => decorateStandingsPayload(item))
   }
-  return classId ? { classId, squadrons: [] } : []
+  return classId
+    ? decorateStandingsPayload({ classId, squadrons: [] }, classId)
+    : []
 }

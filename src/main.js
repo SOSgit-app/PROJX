@@ -9,7 +9,13 @@ import {
 } from './api.js'
 import { parseProjectXWorkbook } from './parser.js'
 import { clearLocalSessions, getClassSession, listClassSessions, saveClassSession } from './sessions.js'
-import { formatPct, loadStandings, rankSquadrons } from './standings.js'
+import {
+  formatPct,
+  loadStandings,
+  rankSquadrons,
+  squadronsForStandingsPhase,
+  standingsPhaseLabel,
+} from './standings.js'
 import {
   SQUADRONS,
   flightsForSquadron,
@@ -293,6 +299,7 @@ const state = {
   standingsClasses: [],
   standingsLoading: false,
   standingsError: '',
+  standingsPhase: 'all',
 }
 
 const app = document.querySelector('#app')
@@ -2016,7 +2023,11 @@ async function refreshStandings(classId = state.standingsClassId) {
 
 function renderStandings() {
   const current = state.standings
-  const ranked = rankSquadrons(current?.squadrons || [])
+  const phase = state.standingsPhase === 'phase1' || state.standingsPhase === 'phase2'
+    ? state.standingsPhase
+    : 'all'
+  const phaseLabel = standingsPhaseLabel(phase)
+  const ranked = rankSquadrons(squadronsForStandingsPhase(current, phase))
   const leader = ranked[0] && ranked[0].tasks ? ranked[0] : null
   const classChips = (state.standingsClasses || [])
     .map(
@@ -2027,6 +2038,24 @@ function renderStandings() {
         data-action="standings-class"
         data-class-id="${escapeHtml(id)}"
       >${escapeHtml(id)}</button>
+    `,
+    )
+    .join('')
+  const phaseTabs = [
+    { id: 'phase1', label: 'Phase I' },
+    { id: 'phase2', label: 'Phase II' },
+    { id: 'all', label: 'All' },
+  ]
+    .map(
+      (tab) => `
+      <button
+        type="button"
+        role="tab"
+        class="standings-tab${tab.id === phase ? ' is-active' : ''}"
+        data-action="standings-phase"
+        data-phase="${tab.id}"
+        aria-selected="${tab.id === phase ? 'true' : 'false'}"
+      >${tab.label}</button>
     `,
     )
     .join('')
@@ -2093,13 +2122,13 @@ function renderStandings() {
                   <div>
                     <p class="eyebrow" style="color:var(--af-gold);font-family:var(--font-display);letter-spacing:.22em;text-transform:uppercase;font-size:.8rem;font-weight:600">Best complete rate</p>
                     <h2>${escapeHtml(leader.name)} leading</h2>
-                    <p>${formatPct(leader.completePct)} complete · ${leader.complete} of ${leader.tasks} tasks · ${leader.incomplete} incomplete</p>
+                    <p>${formatPct(leader.completePct)} complete · ${leader.complete} of ${leader.tasks} ${phaseLabel} tasks · ${leader.incomplete} incomplete</p>
                   </div>
                 </div>`
               : ''
           }
           <section class="standings-chart-panel">
-            <h3>Complete rate</h3>
+            <h3>${phaseLabel} complete rate</h3>
             <div class="standings-chart">${chartRows}</div>
             <p class="standings-legend">
               <span class="is-complete">Complete</span>
@@ -2117,9 +2146,12 @@ function renderStandings() {
       <div class="section-head">
         <span class="eyebrow" style="color:var(--af-gold);font-family:var(--font-display);letter-spacing:.22em;text-transform:uppercase;font-size:.8rem;font-weight:600">Live standings</span>
         <h1>Squadron graph</h1>
-        <p>Compare complete and incomplete rates across squadrons. Highest percent complete is leading.</p>
+        <p>Compare complete and incomplete rates across squadrons for Phase I, Phase II, or both days. Highest percent complete is leading.</p>
       </div>
       ${classChips ? `<div class="standings-chips">${classChips}</div>` : ''}
+      <div class="standings-tabs" role="tablist" aria-label="Standings phase">
+        ${phaseTabs}
+      </div>
       ${body}
     </div>
   `
@@ -3046,6 +3078,13 @@ function bindChrome() {
   app.querySelectorAll('[data-action="standings-class"]').forEach((el) => {
     el.addEventListener('click', () => {
       void refreshStandings(el.dataset.classId)
+    })
+  })
+  app.querySelectorAll('[data-action="standings-phase"]').forEach((el) => {
+    el.addEventListener('click', () => {
+      const next = el.dataset.phase === 'phase1' || el.dataset.phase === 'phase2' ? el.dataset.phase : 'all'
+      if (state.standingsPhase === next) return
+      setState({ standingsPhase: next })
     })
   })
   app.querySelectorAll('[data-action="restore-backup"]').forEach((el) => {

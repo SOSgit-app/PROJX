@@ -338,55 +338,36 @@ export async function putSession(classId, { fileName, workbook }) {
   }
 }
 
-export async function getClassStandings(classId) {
-  const { rows } = await pool.query(
-    `SELECT workbook FROM class_matrices WHERE class_id = $1`,
-    [classId],
+function emptySquadronStat(id) {
+  return {
+    id,
+    flights: 0,
+    tasks: 0,
+    complete: 0,
+    incomplete: 0,
+  }
+}
+
+function ensureSquadronStat(map, id) {
+  if (!map.has(id)) map.set(id, emptySquadronStat(id))
+  return map.get(id)
+}
+
+function scheduledTaskCodes(list) {
+  return new Set(
+    (Array.isArray(list) ? list : [])
+      .map((item) => String(item?.task || '').trim().toUpperCase())
+      .filter(Boolean),
   )
-  const stats = new Map()
-  const flightToSquadron = new Map()
+}
 
-  const ensure = (id) => {
-    if (!stats.has(id)) {
-      stats.set(id, {
-        id,
-        flights: 0,
-        tasks: 0,
-        complete: 0,
-        incomplete: 0,
-      })
-    }
-    return stats.get(id)
-  }
+function countResult(bucket, result) {
+  if (result === 'complete' || result === 'pass') bucket.complete += 1
+  else if (result === 'incomplete' || result === 'fail') bucket.incomplete += 1
+}
 
-  for (const row of rows) {
-    for (const flight of row.workbook?.flights || []) {
-      const flightId = String(flight?.id || '').trim().toUpperCase()
-      const letter = flightId.charAt(0)
-      const match = SQUADRON_PREFIXES.find((s) => s.prefix === letter)
-      if (!match || !flightId) continue
-      flightToSquadron.set(flightId, match.id)
-      const bucket = ensure(match.id)
-      bucket.flights += 1
-      bucket.tasks += (flight.phase1 || []).length + (flight.phase2 || []).length
-    }
-  }
-
-  const records = await listRecords(classId)
-  for (const rec of records) {
-    const flightId = String(rec?.flightId || '').trim().toUpperCase()
-    let squadronId = flightToSquadron.get(flightId)
-    if (!squadronId) {
-      squadronId = SQUADRON_PREFIXES.find((s) => s.prefix === flightId.charAt(0))?.id
-    }
-    if (!squadronId) continue
-    const bucket = ensure(squadronId)
-    const result = rec?.result
-    if (result === 'complete' || result === 'pass') bucket.complete += 1
-    else if (result === 'incomplete' || result === 'fail') bucket.incomplete += 1
-  }
-
-  const squadrons = SQUADRON_PREFIXES.map((s) => stats.get(s.id))
+function finalizeStandingsMap(stats) {
+  return SQUADRON_PREFIXES.map((s) => stats.get(s.id))
     .filter(Boolean)
     .map((s) => {
       const graded = s.complete + s.incomplete
@@ -403,8 +384,73 @@ export async function getClassStandings(classId) {
         remainingPct,
       }
     })
+}
 
-  return { classId, squadrons }
+export async function getClassStandings(classId) {
+  const { rows } = await pool.query(
+    `SELECT workbook FROM class_matrices WHERE class_id = $1`,
+    [classId],
+  )
+  const views = {
+    all: new Map(),
+    phase1: new Map(),
+    phase2: new Map(),
+  }
+  const flightMeta = new Map()
+
+  for (const row of rows) {
+    for (const flight of row.workbook?.flights || []) {
+      const flightId = String(flight?.id || '').trim().toUpperCase()
+      const letter = flightId.charAt(0)
+      const match = SQUADRON_PREFIXES.find((s) => s.prefix === letter)
+      if (!match || !flightId) continue
+      const phase1Codes = scheduledTaskCodes(flight.phase1)
+      const phase2Codes = scheduledTaskCodes(flight.phase2)
+      flightMeta.set(flightId, {
+        squadronId: match.id,
+        phase1: phase1Codes,
+        phase2: phase2Codes,
+      })
+      const p1Tasks = (flight.phase1 || []).length
+      const p2Tasks = (flight.phase2 || []).length
+      const allBucket = ensureSquadronStat(views.all, match.id)
+      const p1Bucket = ensureSquadronStat(views.phase1, match.id)
+      const p2Bucket = ensureSquadronStat(views.phase2, match.id)
+      allBucket.flights += 1
+      p1Bucket.flights += 1
+      p2Bucket.flights += 1
+      allBucket.tasks += p1Tasks + p2Tasks
+      p1Bucket.tasks += p1Tasks
+      p2Bucket.tasks += p2Tasks
+    }
+  }
+
+  const records = await listRecords(classId)
+  for (const rec of records) {
+    const flightId = String(rec?.flightId || '').trim().toUpperCase()
+    const meta = flightMeta.get(flightId)
+    let squadronId = meta?.squadronId
+    if (!squadronId) {
+      squadronId = SQUADRON_PREFIXES.find((s) => s.prefix === flightId.charAt(0))?.id
+    }
+    if (!squadronId) continue
+    const result = rec?.result
+    countResult(ensureSquadronStat(views.all, squadronId), result)
+    const code = String(rec?.taskCode || '').trim().toUpperCase()
+    if (meta?.phase1.has(code)) countResult(ensureSquadronStat(views.phase1, squadronId), result)
+    else if (meta?.phase2.has(code)) countResult(ensureSquadronStat(views.phase2, squadronId), result)
+  }
+
+  const squadrons = finalizeStandingsMap(views.all)
+  return {
+    classId,
+    squadrons,
+    views: {
+      all: squadrons,
+      phase1: finalizeStandingsMap(views.phase1),
+      phase2: finalizeStandingsMap(views.phase2),
+    },
+  }
 }
 
 export async function listStandingClasses() {

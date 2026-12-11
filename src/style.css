@@ -2690,6 +2690,48 @@ body::before {
   color: var(--af-gold-bright);
 }
 
+.standings-tabs {
+  display: grid;
+  grid-template-columns: 1fr 1fr 1fr;
+  margin: 0 0 1.15rem;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  overflow: hidden;
+  background: var(--surface);
+}
+
+.standings-tab {
+  appearance: none;
+  min-height: 48px;
+  padding: 0.55rem 0.4rem;
+  border: none;
+  border-right: 1px solid var(--line);
+  background: transparent;
+  color: inherit;
+  font-family: var(--font-display);
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  font-size: 0.95rem;
+  font-weight: 700;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.standings-tab:last-child {
+  border-right: none;
+}
+
+.standings-tab.is-active {
+  background: rgba(197, 179, 88, 0.2);
+  color: var(--af-gold-bright);
+  box-shadow: inset 0 -3px 0 var(--af-gold);
+}
+
+[data-theme='light'] .standings-tab.is-active {
+  background: rgba(143, 115, 32, 0.14);
+  color: var(--af-gold-bright);
+}
+
 .standings-leader {
   display: grid;
   grid-template-columns: 72px 1fr;
